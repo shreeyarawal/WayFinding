@@ -1,0 +1,203 @@
+/**
+ * Domain types for Way Finding — NYC Public Transit Companion
+ */
+
+export type DataSourceType = 
+  | 'OFFICIAL_LIVE' 
+  | 'SCHEDULED' 
+  | 'CALCULATED_ESTIMATE' 
+  | 'STALE_UNAVAILABLE' 
+  | 'UNVERIFIED_RIDER_REPORT';
+
+export type CommuteStatus = 
+  | 'ON_TRACK' 
+  | 'DELAY_RISK' 
+  | 'DISRUPTED' 
+  | 'NO_DATA';
+
+export type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6; // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+
+export interface ScheduleRule {
+  isRecurring: boolean;
+  daysOfWeek: DayOfWeek[]; // e.g. [1, 2, 3, 4, 5] for Mon-Fri
+  oneTimeDate?: string;     // YYYY-MM-DD in America/New_York
+  targetArrivalTime: string; // HH:mm format (24h or local) e.g. "09:00"
+  safetyBufferMinutes: number; // e.g. 15
+}
+
+export interface SavedPlace {
+  id: string;
+  name: string; // "Home", "Work", "JFK Airport"
+  address?: string;
+  stationId?: string;
+  latitude: number;
+  longitude: number;
+}
+
+export interface SavedCommute {
+  id: string;
+  userId: string;
+  label: string; // "Work", "Clinic", "Columbia Campus"
+  origin: SavedPlace;
+  destination: SavedPlace;
+  schedule: ScheduleRule;
+  preferredModes: ('subway' | 'bus' | 'walk')[];
+  notificationsEnabled: boolean;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  
+  // Last calculated evaluation
+  lastEvaluation?: CommuteEvaluation;
+}
+
+export interface Station {
+  id: string;             // e.g. "127" (Times Sq - 42 St)
+  gtfsStopId: string;     // e.g. "127"
+  name: string;           // "Times Sq - 42 St"
+  lines: string[];        // ["1", "2", "3", "7", "N", "Q", "R", "W", "S", "A", "C", "E"]
+  borough: 'Manhattan' | 'Brooklyn' | 'Queens' | 'Bronx' | 'Staten Island';
+  latitude: number;
+  longitude: number;
+  isTransferPoint: boolean;
+  accessible: boolean;
+}
+
+export interface TransitLine {
+  id: string;             // "1", "A", "7", "L", etc.
+  name: string;           // "1 Broadway - 7 Avenue Local"
+  color: string;          // Hex color e.g. "#EE352E"
+  textColor: string;      // "#FFFFFF" or "#000000"
+  division: 'IRT' | 'BMT' | 'IND' | 'SIR';
+  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Suspended';
+  statusDescription?: string;
+  lastUpdated: string;
+}
+
+export interface LegStep {
+  type: 'WALK' | 'SUBWAY' | 'BUS' | 'TRANSFER';
+  lineId?: string;
+  lineColor?: string;
+  lineTextColor?: string;
+  fromStationName: string;
+  fromStationId?: string;
+  toStationName: string;
+  toStationId?: string;
+  departureTime: string; // ISO or local HH:mm
+  arrivalTime: string;   // ISO or local HH:mm
+  durationMinutes: number;
+  distanceMeters?: number;
+  stopCount?: number;
+  stops?: string[]; // intermediate stop names
+  disrupted?: boolean;
+  disruptionReason?: string;
+  source: DataSourceType;
+}
+
+export interface RouteOption {
+  id: string;
+  summary: string; // "1 Train direct" or "L -> 4/5 with 1 transfer"
+  legs: LegStep[];
+  departureTime: string;      // Recommended leave-by time (HH:mm)
+  arrivalTime: string;        // Destination arrival time (HH:mm)
+  totalDurationMinutes: number;
+  walkingMinutes: number;
+  transferCount: number;
+  minutesDifferenceFromDeadline: number; // Negative = early (buffer), positive = late
+  isRecommended: boolean;
+  recommendationReason: string; // Plain English explanation
+  status: CommuteStatus;
+  dataSource: DataSourceType;
+  freshnessTimestamp: string;
+  activeAlerts: ServiceAlert[];
+}
+
+export interface TripRequest {
+  originStationId?: string;
+  originCoordinates?: { latitude: number; longitude: number };
+  originName: string;
+  destinationStationId?: string;
+  destinationCoordinates?: { latitude: number; longitude: number };
+  destinationName: string;
+  targetArrivalTime?: string; // HH:mm or ISO
+  departureTime?: string;     // HH:mm or ISO
+  targetDate?: string;        // YYYY-MM-DD
+  safetyBufferMinutes?: number;
+  mode: 'arrive_by' | 'leave_now';
+}
+
+export interface ServiceAlert {
+  id: string;
+  source: 'MTA_GTFS_RT' | 'SCHEDULED_WORK' | 'COMMUNITY_REPORT';
+  affectedLines: string[];
+  affectedStationIds: string[];
+  headerText: string;
+  descriptionText: string;
+  cause: string; // e.g. "Signal malfunction", "Track inspection", "Reason not confirmed"
+  effect: string; // "SIGNIFICANT_DELAYS", "DETOUR", "NO_SERVICE"
+  activePeriod: {
+    start: string;
+    end?: string;
+  };
+  lastUpdated: string;
+}
+
+export interface FeedStatus {
+  feedName: string; // "subway_1234567", "subway_ace", "alerts", etc.
+  status: 'ONLINE' | 'DEGRADED' | 'OFFLINE';
+  lastSuccessTimestamp: string;
+  lastError?: string;
+  itemCount: number;
+  isStale: boolean; // true if older than threshold (e.g. 90s)
+}
+
+export interface CommuteEvaluation {
+  commuteId: string;
+  evaluatedAt: string;
+  nextScheduledDate: string; // YYYY-MM-DD
+  targetArrivalTime: string; // e.g. "09:00"
+  recommendedLeaveTime: string; // e.g. "08:15"
+  estimatedArrivalTime: string; // e.g. "08:48"
+  deadlineDeltaMinutes: number; // e.g. -12 (12 min early)
+  status: CommuteStatus;
+  statusMessage: string;
+  chosenRoute: RouteOption;
+  alternativeRoute?: RouteOption; // Side-by-side alternative if disrupted
+  activeAlerts: ServiceAlert[];
+  isMaterialChange: boolean; // whether reevaluation caused a notification
+  dataSource: DataSourceType;
+}
+
+export interface NotificationLog {
+  id: string;
+  userId: string;
+  commuteId: string;
+  commuteLabel: string;
+  title: string;
+  body: string;
+  sentAt: string;
+  type: 'SCHEDULED_REMINDER' | 'DISRUPTION_ALERT' | 'RESOLVED_ALERT';
+  currentRouteETA: string;
+  alternativeRouteETA?: string;
+  disruptionReason?: string;
+  read: boolean;
+  actionUrl?: string;
+}
+
+export interface PushSubscriptionRecord {
+  userId: string;
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  createdAt: string;
+}
+
+export interface StationSearchResult {
+  id: string;
+  name: string;
+  lines: string[];
+  borough: string;
+  matchScore: number;
+}

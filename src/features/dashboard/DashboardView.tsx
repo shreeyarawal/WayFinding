@@ -1,0 +1,394 @@
+import React, { useState } from 'react';
+import { SavedCommute, RouteOption, ServiceAlert } from '@shared/types.js';
+import { StatusChip } from '../../components/StatusChip.js';
+import { SubwayBullet } from '../../components/SubwayBullet.js';
+import { StationAutocomplete } from '../../components/StationAutocomplete.js';
+import { DataSourceBadge } from '../../components/DataSourceBadge.js';
+import { 
+  ArrowRight, 
+  Clock, 
+  MapPin, 
+  AlertTriangle, 
+  Plus, 
+  Play, 
+  Pause, 
+  ChevronRight, 
+  Navigation,
+  Sparkles,
+  RefreshCw
+} from 'lucide-react';
+
+interface DashboardViewProps {
+  nextCommute: SavedCommute | null;
+  savedCommutes: SavedCommute[];
+  activeAlerts: ServiceAlert[];
+  isLoading: boolean;
+  onPlanTrip: (payload: {
+    originName: string;
+    originStationId?: string;
+    destinationName: string;
+    destinationStationId?: string;
+    targetArrivalTime: string;
+    mode: 'arrive_by' | 'leave_now';
+    safetyBufferMinutes: number;
+  }) => void;
+  onViewRoute: (commute: SavedCommute) => void;
+  onEditCommute: (commute: SavedCommute) => void;
+  onToggleCommute: (id: string) => void;
+  onNewCommuteClick: () => void;
+  onRefresh: () => void;
+}
+
+export const DashboardView: React.FC<DashboardViewProps> = ({
+  nextCommute,
+  savedCommutes,
+  activeAlerts,
+  isLoading,
+  onPlanTrip,
+  onViewRoute,
+  onEditCommute,
+  onToggleCommute,
+  onNewCommuteClick,
+  onRefresh,
+}) => {
+  // Quick trip planner state
+  const [originName, setOriginName] = useState('');
+  const [originStationId, setOriginStationId] = useState<string | undefined>();
+  const [destName, setDestName] = useState('');
+  const [destStationId, setDestStationId] = useState<string | undefined>();
+  const [planMode, setPlanMode] = useState<'arrive_by' | 'leave_now'>('arrive_by');
+  const [targetTime, setTargetTime] = useState('09:00');
+  const [bufferMinutes, setBufferMinutes] = useState(10);
+
+  const handleTripSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!originName || !destName) return;
+    onPlanTrip({
+      originName,
+      originStationId,
+      destinationName: destName,
+      destinationStationId: destStationId,
+      targetArrivalTime: targetTime,
+      mode: planMode,
+      safetyBufferMinutes: bufferMinutes,
+    });
+  };
+
+  const currentDateStr = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    weekday: 'long',
+    month: 'short',
+    day: 'numeric',
+  }).format(new Date());
+
+  const evaluation = nextCommute?.lastEvaluation;
+  const isDisrupted = evaluation?.status === 'DISRUPTED';
+
+  return (
+    <div className="space-y-6 pb-20 md:pb-8">
+      {/* Date & Refresh Header */}
+      <div className="flex items-center justify-between">
+        <div>
+          <span className="text-xs font-semibold uppercase tracking-wider text-text-secondary">NYC Today</span>
+          <h1 className="text-xl font-bold text-text-primary tracking-tight">{currentDateStr}</h1>
+        </div>
+        <button
+          onClick={onRefresh}
+          disabled={isLoading}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-600 bg-white border border-slate-200 rounded-subtle hover:bg-slate-50 active:bg-slate-100 smooth-transition shadow-sm disabled:opacity-50"
+          aria-label="Refresh transit conditions"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+          <span className="hidden sm:inline">Refresh Data</span>
+        </button>
+      </div>
+
+      {/* 1. HERO CARD: NEXT COMMUTE */}
+      {nextCommute && evaluation ? (
+        <section aria-labelledby="hero-heading" className="relative overflow-hidden bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6 smooth-transition">
+          <div className="flex items-start justify-between gap-3 mb-4">
+            <div>
+              <div className="flex items-center gap-2 mb-1">
+                <span className="text-xs font-bold uppercase tracking-wider text-accent">Next Commute</span>
+                <span className="text-slate-300">•</span>
+                <span className="text-xs text-text-secondary font-medium">{nextCommute.label}</span>
+              </div>
+              <h2 id="hero-heading" className="text-lg sm:text-xl font-bold text-text-primary tracking-tight flex items-center gap-2">
+                <span>{nextCommute.origin.name.split('/')[0]}</span>
+                <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
+                <span>{nextCommute.destination.name.split('/')[0]}</span>
+              </h2>
+            </div>
+            <StatusChip status={evaluation.status} />
+          </div>
+
+          {/* Primary Action Numbers: LEAVE BY & ETA */}
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 my-5 p-4 rounded-xl bg-slate-50/80 border border-slate-100">
+            <div>
+              <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Leave by</div>
+              <div className="text-2xl sm:text-3xl font-extrabold text-accent mt-0.5 tracking-tight">
+                {evaluation.recommendedLeaveTime}
+              </div>
+              <div className="text-[11px] text-text-secondary mt-1 flex items-center gap-1">
+                <Clock className="w-3 h-3" />
+                <span>Includes {nextCommute.schedule.safetyBufferMinutes}m safety buffer</span>
+              </div>
+            </div>
+
+            <div className="border-l border-slate-200 pl-3 sm:pl-4">
+              <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Destination ETA</div>
+              <div className={`text-2xl sm:text-3xl font-extrabold mt-0.5 tracking-tight ${isDisrupted ? 'text-red-600' : 'text-text-primary'}`}>
+                {evaluation.estimatedArrivalTime}
+              </div>
+              <div className="text-[11px] text-text-secondary mt-1">
+                Arrive by {evaluation.targetArrivalTime} ({evaluation.deadlineDeltaMinutes <= 0 ? `${Math.abs(evaluation.deadlineDeltaMinutes)}m early` : `${evaluation.deadlineDeltaMinutes}m late`})
+              </div>
+            </div>
+          </div>
+
+          {/* Disruption Alert & Side-by-Side Alternative Banner */}
+          {isDisrupted && evaluation.alternativeRoute && (
+            <div className="mb-4 p-3.5 rounded-lg bg-red-50 border border-red-200">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="text-xs flex-1">
+                  <div className="font-bold text-red-900">{evaluation.statusMessage}</div>
+                  <div className="text-red-700 mt-1">
+                    Viable alternative via <span className="font-semibold">{evaluation.alternativeRoute.summary}</span> gets you there by <span className="font-bold underline">{evaluation.alternativeRoute.arrivalTime}</span>.
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Route Summary & Action */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-medium text-text-secondary">Route:</span>
+              <span className="text-xs font-semibold text-text-primary">{evaluation.chosenRoute.summary}</span>
+              <div className="flex items-center gap-1">
+                {evaluation.chosenRoute.legs
+                  .filter(l => l.lineId)
+                  .map((leg, idx) => (
+                    <SubwayBullet key={idx} line={leg.lineId!} size="sm" />
+                  ))}
+              </div>
+              <DataSourceBadge source={evaluation.dataSource} />
+            </div>
+
+            <button
+              onClick={() => onViewRoute(nextCommute)}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-accent hover:bg-accent-hover text-white text-xs font-semibold rounded-subtle smooth-transition shadow-sm"
+            >
+              <span>{isDisrupted ? 'View Alternatives' : 'View Route Details'}</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        </section>
+      ) : (
+        /* Graceful Empty State when no commute saved */
+        <section className="bg-surface rounded-card border border-dashed border-slate-300 p-8 text-center">
+          <Navigation className="w-10 h-10 text-slate-400 mx-auto mb-3 opacity-80" />
+          <h2 className="text-base font-bold text-text-primary">No Scheduled Commute</h2>
+          <p className="text-xs text-text-secondary max-w-sm mx-auto mt-1 mb-4">
+            Save your daily trip (e.g., Work or School) to see instant leave-by times, delay alerts, and automatic alternative routes.
+          </p>
+          <button
+            onClick={onNewCommuteClick}
+            className="inline-flex items-center gap-1.5 px-4 py-2 bg-accent hover:bg-accent-hover text-white text-xs font-semibold rounded-subtle smooth-transition shadow-sm"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Save Your First Commute</span>
+          </button>
+        </section>
+      )}
+
+      {/* 2. PLAN A TRIP (Intuitive & Fast) */}
+      <section aria-labelledby="plan-heading" className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6">
+        <h2 id="plan-heading" className="text-base font-bold text-text-primary mb-4 flex items-center gap-2">
+          <span>Plan a Trip</span>
+          <span className="text-xs font-normal text-text-secondary">· Compare live NYC transit routes</span>
+        </h2>
+
+        <form onSubmit={handleTripSubmit} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
+            <StationAutocomplete
+              id="origin-input"
+              label="Origin Station or Address"
+              placeholder="e.g. 116 St - Columbia or Times Sq"
+              value={originName}
+              onChange={(name, id) => {
+                setOriginName(name);
+                setOriginStationId(id);
+              }}
+              required
+            />
+            <StationAutocomplete
+              id="destination-input"
+              label="Destination Station or Address"
+              placeholder="e.g. Grand Central - 42 St or Fulton St"
+              value={destName}
+              onChange={(name, id) => {
+                setDestName(name);
+                setDestStationId(id);
+              }}
+              required
+            />
+          </div>
+
+          {/* Time & Buffer Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <div className="flex items-center gap-2">
+              <div className="flex rounded-subtle bg-slate-100 p-0.5 border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setPlanMode('arrive_by')}
+                  className={`px-3 py-1 text-xs font-semibold rounded ${planMode === 'arrive_by' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+                >
+                  Arrive by
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlanMode('leave_now')}
+                  className={`px-3 py-1 text-xs font-semibold rounded ${planMode === 'leave_now' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+                >
+                  Leave now
+                </button>
+              </div>
+
+              {planMode === 'arrive_by' && (
+                <input
+                  type="time"
+                  value={targetTime}
+                  onChange={(e) => setTargetTime(e.target.value)}
+                  className="px-2.5 py-1 text-xs font-semibold bg-white border border-slate-200 rounded-subtle text-text-primary focus:outline-none focus:ring-2 focus:ring-accent"
+                />
+              )}
+
+              <select
+                value={bufferMinutes}
+                onChange={(e) => setBufferMinutes(Number(e.target.value))}
+                className="px-2.5 py-1 text-xs font-medium bg-white border border-slate-200 rounded-subtle text-text-secondary focus:outline-none"
+              >
+                <option value={5}>5m buffer</option>
+                <option value={10}>10m buffer</option>
+                <option value={15}>15m buffer</option>
+                <option value={20}>20m buffer</option>
+              </select>
+            </div>
+
+            <button
+              type="submit"
+              disabled={!originName || !destName}
+              className="w-full sm:w-auto px-5 py-2.5 bg-accent hover:bg-accent-hover active:bg-blue-800 disabled:opacity-40 text-white text-sm font-semibold rounded-subtle smooth-transition shadow-sm flex items-center justify-center gap-2"
+            >
+              <span>Find Routes</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* 3. SAVED COMMUTES (Compact List) */}
+      <section aria-labelledby="saved-heading" className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6">
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 id="saved-heading" className="text-base font-bold text-text-primary">Saved Commutes</h2>
+            <p className="text-xs text-text-secondary">Monitored automatically around your schedule</p>
+          </div>
+          <button
+            onClick={onNewCommuteClick}
+            className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:text-accent-hover"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Commute</span>
+          </button>
+        </div>
+
+        {savedCommutes.length === 0 ? (
+          <p className="text-xs text-slate-500 py-3">No saved commutes yet.</p>
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {savedCommutes.map((c) => {
+              const evalData = c.lastEvaluation;
+              return (
+                <div key={c.id} className="py-3.5 flex items-center justify-between gap-3 first:pt-0 last:pb-0">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 mb-0.5">
+                      <span className="font-semibold text-sm text-text-primary truncate">{c.label}</span>
+                      {evalData && <StatusChip status={evalData.status} />}
+                    </div>
+                    <div className="text-xs text-text-secondary truncate">
+                      {c.origin.name.split('/')[0]} → {c.destination.name.split('/')[0]}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2 flex-wrap">
+                      <span>Target: {c.schedule.targetArrivalTime}</span>
+                      <span>•</span>
+                      <span>
+                        {c.schedule.isRecurring 
+                          ? (c.schedule.daysOfWeek.length === 5 ? 'Mon–Fri' : `${c.schedule.daysOfWeek.length} days/wk`)
+                          : `One-time (${c.schedule.oneTimeDate})`}
+                      </span>
+                      {evalData && (
+                        <>
+                          <span>•</span>
+                          <span className="font-semibold text-text-primary">Leave by {evalData.recommendedLeaveTime}</span>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      onClick={() => onToggleCommute(c.id)}
+                      className={`p-2 rounded-full smooth-transition ${c.isActive ? 'text-emerald-700 bg-emerald-50 hover:bg-emerald-100' : 'text-slate-400 bg-slate-100 hover:bg-slate-200'}`}
+                      title={c.isActive ? 'Pause commute monitoring' : 'Resume commute monitoring'}
+                      aria-label={c.isActive ? `Pause ${c.label}` : `Resume ${c.label}`}
+                    >
+                      {c.isActive ? <Play className="w-3.5 h-3.5 fill-current" /> : <Pause className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      onClick={() => onEditCommute(c)}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-subtle smooth-transition"
+                    >
+                      Edit
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 4. RELEVANT ALERTS ONLY (Contextual, No Wall of Noise) */}
+      {activeAlerts.length > 0 && (
+        <section aria-labelledby="alerts-heading" className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6">
+          <div className="flex items-center gap-2 mb-3">
+            <AlertTriangle className="w-4 h-4 text-amber-600" />
+            <h2 id="alerts-heading" className="text-base font-bold text-text-primary">Relevant Transit Advisories</h2>
+          </div>
+          <div className="space-y-3">
+            {activeAlerts.slice(0, 3).map((alert) => (
+              <div key={alert.id} className="p-3 rounded-lg bg-amber-50/60 border border-amber-200/80 text-xs">
+                <div className="flex items-center gap-2 mb-1">
+                  <div className="flex items-center gap-1">
+                    {alert.affectedLines.map((line) => (
+                      <SubwayBullet key={line} line={line} size="sm" />
+                    ))}
+                  </div>
+                  <span className="font-bold text-amber-900">{alert.headerText}</span>
+                </div>
+                <p className="text-amber-800 leading-relaxed">{alert.descriptionText}</p>
+                <div className="mt-2 text-[10px] text-amber-700 font-medium flex items-center justify-between">
+                  <span>Cause: {alert.cause}</span>
+                  <span>Updated: {new Date(alert.lastUpdated).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+};
