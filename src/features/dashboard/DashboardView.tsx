@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { SavedCommute, RouteOption, ServiceAlert } from '@shared/types.js';
+import { SavedCommute, RouteOption, ServiceAlert, SavedPlace } from '@shared/types.js';
 import { StatusChip } from '../../components/StatusChip.js';
 import { SubwayBullet } from '../../components/SubwayBullet.js';
-import { StationAutocomplete } from '../../components/StationAutocomplete.js';
+import { BusBadge } from '../../components/BusBadge.js';
+import { LocationAutocomplete } from '../../components/LocationAutocomplete.js';
 import { DataSourceBadge } from '../../components/DataSourceBadge.js';
 import { 
   ArrowRight, 
@@ -15,12 +16,18 @@ import {
   ChevronRight, 
   Navigation,
   Sparkles,
-  RefreshCw
+  RefreshCw,
+  Home,
+  Briefcase,
+  Layers,
+  Bus,
+  Train
 } from 'lucide-react';
 
 interface DashboardViewProps {
   nextCommute: SavedCommute | null;
   savedCommutes: SavedCommute[];
+  savedPlaces?: SavedPlace[];
   activeAlerts: ServiceAlert[];
   isLoading: boolean;
   onPlanTrip: (payload: {
@@ -31,6 +38,7 @@ interface DashboardViewProps {
     targetArrivalTime: string;
     mode: 'arrive_by' | 'leave_now';
     safetyBufferMinutes: number;
+    preferredModes?: ('subway' | 'bus' | 'walk')[];
   }) => void;
   onViewRoute: (commute: SavedCommute) => void;
   onEditCommute: (commute: SavedCommute) => void;
@@ -42,6 +50,7 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   nextCommute,
   savedCommutes,
+  savedPlaces = [],
   activeAlerts,
   isLoading,
   onPlanTrip,
@@ -59,10 +68,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [planMode, setPlanMode] = useState<'arrive_by' | 'leave_now'>('arrive_by');
   const [targetTime, setTargetTime] = useState('09:00');
   const [bufferMinutes, setBufferMinutes] = useState(10);
+  const [transitModeFilter, setTransitModeFilter] = useState<'all' | 'subway' | 'bus'>('all');
 
   const handleTripSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!originName || !destName) return;
+
+    let preferredModes: ('subway' | 'bus' | 'walk')[] = ['subway', 'bus', 'walk'];
+    if (transitModeFilter === 'subway') preferredModes = ['subway', 'walk'];
+    if (transitModeFilter === 'bus') preferredModes = ['bus', 'walk'];
+
     onPlanTrip({
       originName,
       originStationId,
@@ -71,6 +86,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       targetArrivalTime: targetTime,
       mode: planMode,
       safetyBufferMinutes: bufferMinutes,
+      preferredModes,
     });
   };
 
@@ -114,10 +130,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <span className="text-xs text-text-secondary font-medium">{nextCommute.label}</span>
               </div>
               <h2 id="hero-heading" className="text-lg sm:text-xl font-bold text-text-primary tracking-tight flex items-center gap-2">
-                <span>{nextCommute.origin.name.split('/')[0]}</span>
+                <span className="flex items-center gap-1.5">
+                  {nextCommute.origin.name.toLowerCase().includes('home') && (
+                    <Home className="w-4 h-4 text-accent shrink-0" />
+                  )}
+                  <span>{nextCommute.origin.name.split('/')[0]}</span>
+                </span>
                 <ArrowRight className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>{nextCommute.destination.name.split('/')[0]}</span>
+                <span className="flex items-center gap-1.5">
+                  {nextCommute.destination.name.toLowerCase().includes('work') && (
+                    <Briefcase className="w-4 h-4 text-amber-600 shrink-0" />
+                  )}
+                  <span>{nextCommute.destination.name.split('/')[0]}</span>
+                </span>
               </h2>
+              {nextCommute.origin.address && (
+                <p className="text-[11px] text-text-secondary mt-0.5">
+                  Door-to-door from: <span className="font-medium text-slate-700">{nextCommute.origin.address}</span>
+                </p>
+              )}
             </div>
             <StatusChip status={evaluation.status} />
           </div>
@@ -170,7 +201,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 {evaluation.chosenRoute.legs
                   .filter(l => l.lineId)
                   .map((leg, idx) => (
-                    <SubwayBullet key={idx} line={leg.lineId!} size="sm" />
+                    leg.type === 'BUS' ? (
+                      <BusBadge key={idx} line={leg.lineId!} size="sm" />
+                    ) : (
+                      <SubwayBullet key={idx} line={leg.lineId!} size="sm" />
+                    )
                   ))}
               </div>
               <DataSourceBadge source={evaluation.dataSource} />
@@ -191,7 +226,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <Navigation className="w-10 h-10 text-slate-400 mx-auto mb-3 opacity-80" />
           <h2 className="text-base font-bold text-text-primary">No Scheduled Commute</h2>
           <p className="text-xs text-text-secondary max-w-sm mx-auto mt-1 mb-4">
-            Save your daily trip (e.g., Work or School) to see instant leave-by times, delay alerts, and automatic alternative routes.
+            Save your daily trip (e.g., Home to Work or School) to see instant leave-by times, delay alerts, and automatic alternative routes.
           </p>
           <button
             onClick={onNewCommuteClick}
@@ -203,31 +238,68 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </section>
       )}
 
-      {/* 2. PLAN A TRIP (Intuitive & Fast) */}
+      {/* 2. PLAN A TRIP (Door-to-Door, Any Location, All Transportation Modes) */}
       <section aria-labelledby="plan-heading" className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6">
-        <h2 id="plan-heading" className="text-base font-bold text-text-primary mb-4 flex items-center gap-2">
-          <span>Plan a Trip</span>
-          <span className="text-xs font-normal text-text-secondary">· Compare live NYC transit routes</span>
-        </h2>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4">
+          <div>
+            <h2 id="plan-heading" className="text-base font-bold text-text-primary flex items-center gap-2">
+              <span>Plan a Trip</span>
+              <span className="text-xs font-normal text-text-secondary">· Door-to-Door Multimodal NYC Transit</span>
+            </h2>
+            <p className="text-xs text-text-secondary mt-0.5">
+              Enter any home address, landmark, bus stop, or subway station
+            </p>
+          </div>
+
+          {/* Mode Preference Selector */}
+          <div className="flex rounded-subtle bg-slate-100 p-0.5 border border-slate-200 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setTransitModeFilter('all')}
+              className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded smooth-transition ${transitModeFilter === 'all' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+            >
+              <Layers className="w-3.5 h-3.5 text-accent" />
+              <span>All Modes</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTransitModeFilter('subway')}
+              className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded smooth-transition ${transitModeFilter === 'subway' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+            >
+              <Train className="w-3.5 h-3.5 text-blue-600" />
+              <span>Subway Only</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTransitModeFilter('bus')}
+              className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded smooth-transition ${transitModeFilter === 'bus' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+            >
+              <Bus className="w-3.5 h-3.5 text-cyan-600" />
+              <span>Bus Only</span>
+            </button>
+          </div>
+        </div>
 
         <form onSubmit={handleTripSubmit} className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
-            <StationAutocomplete
+            <LocationAutocomplete
               id="origin-input"
-              label="Origin Station or Address"
-              placeholder="e.g. 116 St - Columbia or Times Sq"
+              label="Origin (Home, Address, Landmark, or Stop)"
+              placeholder="e.g. Home, 740 West End Ave, or Times Sq"
               value={originName}
+              savedPlaces={savedPlaces}
               onChange={(name, id) => {
                 setOriginName(name);
                 setOriginStationId(id);
               }}
               required
             />
-            <StationAutocomplete
+            <LocationAutocomplete
               id="destination-input"
-              label="Destination Station or Address"
-              placeholder="e.g. Grand Central - 42 St or Fulton St"
+              label="Destination (Work, Address, Landmark, or Stop)"
+              placeholder="e.g. Work, 350 5th Ave, or Grand Central"
               value={destName}
+              savedPlaces={savedPlaces}
               onChange={(name, id) => {
                 setDestName(name);
                 setDestStationId(id);
@@ -238,7 +310,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
           {/* Time & Buffer Controls */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <div className="flex rounded-subtle bg-slate-100 p-0.5 border border-slate-200">
                 <button
                   type="button"

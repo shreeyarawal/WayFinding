@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { RouteOption, LegStep } from '@shared/types.js';
 import { StatusChip } from '../../components/StatusChip.js';
 import { SubwayBullet } from '../../components/SubwayBullet.js';
+import { BusBadge } from '../../components/BusBadge.js';
 import { DataSourceBadge } from '../../components/DataSourceBadge.js';
 import { 
   ArrowLeft, 
@@ -11,8 +12,8 @@ import {
   Check, 
   AlertTriangle, 
   ShieldCheck, 
-  ChevronDown, 
-  ChevronUp 
+  Bus,
+  Train
 } from 'lucide-react';
 
 interface TripPlannerViewProps {
@@ -33,8 +34,6 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
   onSaveAsCommute,
 }) => {
   const [selectedRouteId, setSelectedRouteId] = useState<string>(routes[0]?.id || '');
-  const [expandedLegsRouteId, setExpandedLegsRouteId] = useState<string>(routes[0]?.id || '');
-
   const selectedRoute = routes.find(r => r.id === selectedRouteId) || routes[0];
 
   return (
@@ -63,7 +62,7 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
           <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto mb-2" />
           <h2 className="text-base font-bold text-text-primary">No Viable Transit Routes Found</h2>
           <p className="text-xs text-text-secondary mt-1">
-            Please verify the stations selected or try nearby transfer hubs.
+            Please verify the addresses or stations selected.
           </p>
         </div>
       ) : (
@@ -71,13 +70,15 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
           {/* Left Column: 2–4 Comparable Route Cards */}
           <div className="lg:col-span-7 space-y-3.5">
             <div className="text-xs font-semibold text-text-secondary uppercase tracking-wider">
-              {routes.length} Recommended Options · Sorted by Reliability
+              {routes.length} Multimodal Options · Sorted by Deadline Reliability
             </div>
 
-            {routes.map((route, idx) => {
+            {routes.map((route) => {
               const isSelected = route.id === selectedRouteId;
               const delta = route.minutesDifferenceFromDeadline;
               const isDisrupted = route.status === 'DISRUPTED';
+              const hasBus = route.legs.some(l => l.type === 'BUS');
+              const hasSubway = route.legs.some(l => l.type === 'SUBWAY');
 
               return (
                 <div
@@ -99,6 +100,12 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                         </span>
                       )}
                       <StatusChip status={route.status} />
+                      {hasBus && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-800 bg-cyan-50 border border-cyan-200 px-2 py-0.5 rounded-full">
+                          <Bus className="w-3 h-3 text-cyan-600" />
+                          <span>Bus Service</span>
+                        </span>
+                      )}
                     </div>
                     <DataSourceBadge source={route.dataSource} />
                   </div>
@@ -142,15 +149,19 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                         <span>{route.walkingMinutes} min walk</span>
                       </span>
                       <span>•</span>
-                      <span>{route.transferCount === 0 ? 'Direct train' : `${route.transferCount} transfer`}</span>
+                      <span>{route.transferCount === 0 ? 'Direct trip' : `${route.transferCount} transfer`}</span>
                     </div>
 
-                    {/* Subway Line Bullets */}
-                    <div className="flex items-center gap-1">
+                    {/* Transit Line Badges (Subway Bullets & Bus Badges) */}
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       {route.legs
                         .filter(l => l.lineId)
                         .map((l, i) => (
-                          <SubwayBullet key={i} line={l.lineId!} size="sm" />
+                          l.type === 'BUS' ? (
+                            <BusBadge key={i} line={l.lineId!} size="sm" />
+                          ) : (
+                            <SubwayBullet key={i} line={l.lineId!} size="sm" />
+                          )
                         ))}
                     </div>
                   </div>
@@ -163,7 +174,7 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
           <div className="lg:col-span-5">
             <div className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6 sticky top-20">
               <div className="flex items-center justify-between mb-4">
-                <h2 className="text-base font-bold text-text-primary">Trip Itinerary</h2>
+                <h2 className="text-base font-bold text-text-primary">Door-to-Door Itinerary</h2>
                 <span className="text-xs font-semibold text-accent">{selectedRoute.totalDurationMinutes} mins total</span>
               </div>
 
@@ -171,7 +182,9 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
               <div className="space-y-4 relative before:absolute before:left-3.5 before:top-4 before:bottom-4 before:w-0.5 before:bg-slate-200">
                 {selectedRoute.legs.map((leg, index) => {
                   const isSubway = leg.type === 'SUBWAY';
+                  const isBus = leg.type === 'BUS';
                   const isTransfer = leg.type === 'TRANSFER';
+                  const isWalk = leg.type === 'WALK';
 
                   return (
                     <div key={index} className="relative flex items-start gap-3 pl-1">
@@ -179,6 +192,10 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                       <div className="relative z-10 shrink-0">
                         {isSubway && leg.lineId ? (
                           <SubwayBullet line={leg.lineId} size="sm" />
+                        ) : isBus && leg.lineId ? (
+                          <div className="w-6 h-6 rounded bg-cyan-600 text-white flex items-center justify-center text-xs font-bold shadow-sm">
+                            <Bus className="w-3.5 h-3.5" />
+                          </div>
                         ) : isTransfer ? (
                           <div className="w-5 h-5 rounded-full bg-slate-200 text-slate-600 flex items-center justify-center text-[10px] font-bold">
                             ⇄
@@ -193,10 +210,15 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                       {/* Leg Details */}
                       <div className="flex-1 min-w-0 pt-0.5">
                         <div className="flex items-baseline justify-between text-xs">
-                          <span className="font-bold text-text-primary">
-                            {isSubway ? `${leg.lineId} Subway Train` : isTransfer ? 'Station Transfer Walk' : 'Walk'}
+                          <span className="font-bold text-text-primary flex items-center gap-1.5">
+                            {isSubway && <span>{leg.lineId} Subway Train</span>}
+                            {isBus && <span>{leg.lineId} Bus</span>}
+                            {isTransfer && <span>Transit Transfer Walk</span>}
+                            {isWalk && <span>Walk</span>}
                           </span>
-                          <span className="text-text-secondary font-medium">{leg.durationMinutes} min</span>
+                          <span className="text-text-secondary font-medium">
+                            {leg.durationMinutes} min {leg.distanceMeters ? `(${leg.distanceMeters}m)` : ''}
+                          </span>
                         </div>
 
                         <div className="text-xs text-text-secondary mt-0.5">

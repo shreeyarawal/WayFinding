@@ -6,7 +6,9 @@ import {
   TransitLine, 
   FeedStatus, 
   NotificationLog, 
-  Station 
+  Station,
+  SavedPlace,
+  BusLine
 } from '@shared/types.js';
 import { api } from './lib/api.js';
 import { Navigation, NavTab } from './components/Navigation.js';
@@ -24,8 +26,10 @@ export function App() {
   // Core Data
   const [nextCommute, setNextCommute] = useState<SavedCommute | null>(null);
   const [savedCommutes, setSavedCommutes] = useState<SavedCommute[]>([]);
+  const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>([]);
   const [stations, setStations] = useState<Station[]>([]);
   const [transitLines, setTransitLines] = useState<TransitLine[]>([]);
+  const [busLines, setBusLines] = useState<BusLine[]>([]);
   const [alerts, setAlerts] = useState<ServiceAlert[]>([]);
   const [feedStatuses, setFeedStatuses] = useState<FeedStatus[]>([]);
   const [notifications, setNotifications] = useState<NotificationLog[]>([]);
@@ -57,6 +61,8 @@ export function App() {
         feeds,
         notifs,
         userSettings,
+        places,
+        buses,
       ] = await Promise.all([
         api.getNextCommute(),
         api.getCommutes(),
@@ -66,6 +72,8 @@ export function App() {
         api.getFeedStatus(),
         api.getNotifications(),
         api.getSettings(),
+        api.getSavedPlaces(),
+        api.getBusLines(),
       ]);
 
       setNextCommute(next);
@@ -76,6 +84,8 @@ export function App() {
       setFeedStatuses(feeds);
       setNotifications(notifs);
       setSettings(userSettings);
+      setSavedPlaces(places);
+      setBusLines(buses);
     } catch (err) {
       console.error('Failed to load initial data:', err);
     } finally {
@@ -151,6 +161,23 @@ export function App() {
     await loadAllData();
   };
 
+  // Place actions (Home, Work, Custom)
+  const handleSavePlace = async (placePayload: Partial<SavedPlace>) => {
+    if (placePayload.id) {
+      await api.updateSavedPlace(placePayload.id, placePayload);
+    } else {
+      await api.createSavedPlace(placePayload);
+    }
+    const places = await api.getSavedPlaces();
+    setSavedPlaces(places);
+  };
+
+  const handleDeletePlace = async (id: string) => {
+    await api.deleteSavedPlace(id);
+    const places = await api.getSavedPlaces();
+    setSavedPlaces(places);
+  };
+
   // Simulation handlers
   const handleTriggerDisruptionTest = async () => {
     await api.simulateDisruption({
@@ -207,6 +234,7 @@ export function App() {
               <DashboardView
                 nextCommute={nextCommute}
                 savedCommutes={savedCommutes}
+                savedPlaces={savedPlaces}
                 activeAlerts={alerts}
                 isLoading={isLoading}
                 onPlanTrip={handlePlanTrip}
@@ -222,6 +250,7 @@ export function App() {
               <LiveTransitView
                 stations={stations}
                 transitLines={transitLines}
+                busLines={busLines}
                 alerts={alerts}
                 feedStatuses={feedStatuses}
                 onRefresh={loadAllData}
@@ -231,6 +260,7 @@ export function App() {
             {currentTab === 'commutes' && (
               <CommutesView
                 commutes={savedCommutes}
+                savedPlaces={savedPlaces}
                 onSaveCommute={handleSaveCommute}
                 onDeleteCommute={handleDeleteCommute}
                 onToggleCommute={handleToggleCommute}
@@ -240,6 +270,9 @@ export function App() {
             {currentTab === 'settings' && (
               <SettingsView
                 settings={settings}
+                savedPlaces={savedPlaces}
+                onSavePlace={handleSavePlace}
+                onDeletePlace={handleDeletePlace}
                 onUpdateSettings={async (updates) => {
                   const updated = await api.updateSettings(updates);
                   setSettings(updated);

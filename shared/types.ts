@@ -27,11 +27,37 @@ export interface ScheduleRule {
 
 export interface SavedPlace {
   id: string;
-  name: string; // "Home", "Work", "JFK Airport"
+  name: string; // "Home", "Work", "JFK Airport", "Gym"
   address?: string;
   stationId?: string;
   latitude: number;
   longitude: number;
+  type?: 'home' | 'work' | 'custom' | 'station' | 'bus_stop';
+  icon?: string;
+}
+
+export interface BusStop {
+  id: string;
+  name: string;
+  busLines: string[];
+  borough: 'Manhattan' | 'Brooklyn' | 'Queens' | 'Bronx' | 'Staten Island';
+  latitude: number;
+  longitude: number;
+  connectedSubwayStationId?: string;
+}
+
+export interface BusLine {
+  id: string; // e.g. "M15-SBS", "B44-SBS", "M34-SBS", "Q32"
+  name: string; // "M15 Select Bus Service (1st & 2nd Aves)"
+  borough: 'Manhattan' | 'Brooklyn' | 'Queens' | 'Bronx' | 'Staten Island' | 'Citywide';
+  serviceType: 'SBS' | 'LOCAL' | 'EXPRESS';
+  color: string;
+  textColor: string;
+  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Detour';
+  statusDescription?: string;
+  headwayMinutes: number;
+  stops: Array<{ id: string; name: string; latitude: number; longitude: number }>;
+  lastUpdated: string;
 }
 
 export interface SavedCommute {
@@ -124,6 +150,20 @@ export interface TripRequest {
   targetDate?: string;        // YYYY-MM-DD
   safetyBufferMinutes?: number;
   mode: 'arrive_by' | 'leave_now';
+  preferredModes?: ('subway' | 'bus' | 'walk')[];
+}
+
+export interface PlaceSearchResult {
+  id: string;
+  name: string;
+  address?: string;
+  type: 'saved_place' | 'address' | 'landmark' | 'station' | 'bus_stop';
+  borough: string;
+  latitude: number;
+  longitude: number;
+  lines?: string[];
+  stationId?: string;
+  matchScore: number;
 }
 
 export interface ServiceAlert {

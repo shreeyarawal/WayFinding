@@ -1,9 +1,12 @@
 import { 
   StationSearchResult, 
+  PlaceSearchResult,
   Station, 
   RouteOption, 
   SavedCommute, 
+  SavedPlace,
   TransitLine, 
+  BusLine,
   ServiceAlert, 
   FeedStatus, 
   NotificationLog 
@@ -12,6 +15,48 @@ import {
 const API_BASE = '/api';
 
 export const api = {
+  // Places & Unified Geocoder (Home, Work, Addresses, Landmarks, Stations, Buses)
+  searchPlaces: async (query: string): Promise<PlaceSearchResult[]> => {
+    const res = await fetch(`${API_BASE}/places/search?q=${encodeURIComponent(query)}`);
+    if (!res.ok) throw new Error('Failed to search places');
+    const data = await res.json();
+    return data.results;
+  },
+
+  getSavedPlaces: async (): Promise<SavedPlace[]> => {
+    const res = await fetch(`${API_BASE}/places`);
+    if (!res.ok) throw new Error('Failed to fetch saved places');
+    const data = await res.json();
+    return data.places;
+  },
+
+  createSavedPlace: async (place: Partial<SavedPlace>): Promise<SavedPlace> => {
+    const res = await fetch(`${API_BASE}/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(place),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to create place');
+    return data.place;
+  },
+
+  updateSavedPlace: async (id: string, place: Partial<SavedPlace>): Promise<SavedPlace> => {
+    const res = await fetch(`${API_BASE}/places/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(place),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update place');
+    return data.place;
+  },
+
+  deleteSavedPlace: async (id: string): Promise<void> => {
+    const res = await fetch(`${API_BASE}/places/${id}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Failed to delete place');
+  },
+
   // Stations & Autocomplete
   searchStations: async (query: string): Promise<StationSearchResult[]> => {
     const res = await fetch(`${API_BASE}/stations/search?q=${encodeURIComponent(query)}`);
@@ -44,6 +89,7 @@ export const api = {
     departureTime?: string;
     safetyBufferMinutes?: number;
     mode: 'arrive_by' | 'leave_now';
+    preferredModes?: ('subway' | 'bus' | 'walk')[];
   }): Promise<RouteOption[]> => {
     const res = await fetch(`${API_BASE}/trips/plan`, {
       method: 'POST',
@@ -114,6 +160,13 @@ export const api = {
     if (!res.ok) throw new Error('Failed to fetch transit lines');
     const data = await res.json();
     return data.lines;
+  },
+
+  getBusLines: async (): Promise<BusLine[]> => {
+    const res = await fetch(`${API_BASE}/transit/buses`);
+    if (!res.ok) throw new Error('Failed to fetch bus lines');
+    const data = await res.json();
+    return data.busLines;
   },
 
   getAlerts: async (): Promise<ServiceAlert[]> => {

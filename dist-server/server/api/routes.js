@@ -4,8 +4,69 @@ import { transitRouter } from '../routing/router.js';
 import { dbStore } from '../db/store.js';
 import { mtaFeedClient } from '../transit/feedClient.js';
 import { commuteMonitorService } from '../monitoring/monitor.js';
+import { searchAllPlaces } from '../transit/places.js';
+import { NYC_BUS_LINES } from '../transit/buses.js';
 export const apiRouter = Router();
 const CURRENT_USER_ID = 'user_default';
+// --- PLACES & UNIFIED AUTOCOMPLETE (Home, Work, Addresses, Landmarks, Stations, Buses) ---
+apiRouter.get('/places/search', (req, res) => {
+    const query = req.query.q || '';
+    const limit = parseInt(req.query.limit) || 10;
+    const userPlaces = dbStore.getSavedPlaces(CURRENT_USER_ID);
+    const results = searchAllPlaces(query, userPlaces, limit);
+    res.json({ results });
+});
+apiRouter.get('/places', (_req, res) => {
+    const places = dbStore.getSavedPlaces(CURRENT_USER_ID);
+    res.json({ places });
+});
+apiRouter.post('/places', (req, res) => {
+    try {
+        const { name, address, type = 'custom', latitude, longitude, stationId } = req.body;
+        if (!name) {
+            return res.status(400).json({ error: 'Place name is required.' });
+        }
+        const newPlace = {
+            id: `place_${Date.now()}`,
+            name,
+            address: address || name,
+            type,
+            latitude: Number(latitude) || 40.7580,
+            longitude: Number(longitude) || -73.9855,
+            stationId,
+        };
+        const saved = dbStore.savePlace(newPlace);
+        res.status(201).json({ place: saved });
+    }
+    catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+apiRouter.put('/places/:id', (req, res) => {
+    try {
+        const existing = dbStore.getPlaceById(req.params.id, CURRENT_USER_ID);
+        if (!existing) {
+            return res.status(404).json({ error: 'Place not found' });
+        }
+        const updated = {
+            ...existing,
+            ...req.body,
+            id: existing.id,
+        };
+        dbStore.savePlace(updated);
+        res.json({ place: updated });
+    }
+    catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+});
+apiRouter.delete('/places/:id', (req, res) => {
+    const success = dbStore.deletePlace(req.params.id, CURRENT_USER_ID);
+    if (!success) {
+        return res.status(404).json({ error: 'Place not found' });
+    }
+    res.json({ success: true });
+});
 // --- STATIONS & AUTOCOMPLETE ---
 apiRouter.get('/stations/search', (req, res) => {
     const query = req.query.q || '';
@@ -43,18 +104,25 @@ apiRouter.post('/trips/plan', async (req, res) => {
         const routes = await transitRouter.planTrip({
             originStationId,
             originName,
+            originCoordinates: req.body.originCoordinates,
             destinationStationId,
             destinationName,
+            destinationCoordinates: req.body.destinationCoordinates,
             targetArrivalTime,
             departureTime,
             safetyBufferMinutes: Number(safetyBufferMinutes) || 10,
             mode: mode || 'arrive_by',
+            preferredModes: req.body.preferredModes,
         });
         res.json({ routes });
     }
     catch (err) {
         res.status(400).json({ error: err.message });
     }
+});
+// --- BUSES ---
+apiRouter.get('/transit/buses', (_req, res) => {
+    res.json({ busLines: NYC_BUS_LINES });
 });
 // --- SAVED COMMUTES ---
 apiRouter.get('/commutes', async (_req, res) => {

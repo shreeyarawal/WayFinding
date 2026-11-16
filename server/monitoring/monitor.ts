@@ -120,6 +120,18 @@ export class CommuteMonitorService {
       dataSource: chosenRoute.dataSource,
     };
 
+    // Index the lines and stations in this commute's route for inverted index matching
+    const lines: string[] = [];
+    const stations: string[] = [];
+    if (chosenRoute) {
+      for (const leg of chosenRoute.legs) {
+        if (leg.lineId) lines.push(leg.lineId);
+        if (leg.fromStationId) stations.push(leg.fromStationId);
+        if (leg.toStationId) stations.push(leg.toStationId);
+      }
+    }
+    commuteInvertedIndex.indexCommute(commute.id, lines, stations);
+
     // Check if notification is warranted
     await this.processNotificationTriggers(commute, evaluation);
 
@@ -130,7 +142,22 @@ export class CommuteMonitorService {
    * Re-evaluates commutes affected by a specific service alert via the Inverted Index
    */
   public async handleAlertUpdate(alert: ServiceAlert): Promise<CommuteEvaluation[]> {
-    const affectedCommuteIds = commuteInvertedIndex.getAffectedCommutes(alert);
+    let affectedCommuteIds = commuteInvertedIndex.getAffectedCommutes(alert);
+
+    // Proactively check all active commutes in dbStore if not yet indexed
+    if (affectedCommuteIds.length === 0) {
+      const allActive = dbStore.getAllActiveCommutes();
+      for (const c of allActive) {
+        const affectsOrigin = alert.affectedStationIds?.includes(c.origin.stationId || '');
+        const affectsDest = alert.affectedStationIds?.includes(c.destination.stationId || '');
+        if (affectsOrigin || affectsDest) {
+          if (!affectedCommuteIds.includes(c.id)) {
+            affectedCommuteIds.push(c.id);
+          }
+        }
+      }
+    }
+
     const updatedEvaluations: CommuteEvaluation[] = [];
 
     for (const cid of affectedCommuteIds) {

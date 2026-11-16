@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Station, TransitLine, ServiceAlert, FeedStatus } from '@shared/types.js';
+import { Station, TransitLine, ServiceAlert, FeedStatus, BusLine } from '@shared/types.js';
 import { api } from '../../lib/api.js';
 import { SubwayBullet } from '../../components/SubwayBullet.js';
+import { BusBadge } from '../../components/BusBadge.js';
 import { DataSourceBadge } from '../../components/DataSourceBadge.js';
 import { 
   Radio, 
@@ -12,12 +13,16 @@ import {
   CheckCircle2, 
   AlertOctagon, 
   RefreshCw,
-  Info
+  Info,
+  Bus,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 
 interface LiveTransitViewProps {
   stations: Station[];
   transitLines: TransitLine[];
+  busLines?: BusLine[];
   alerts: ServiceAlert[];
   feedStatuses: FeedStatus[];
   onRefresh: () => void;
@@ -26,6 +31,7 @@ interface LiveTransitViewProps {
 export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
   stations,
   transitLines,
+  busLines = [],
   alerts,
   feedStatuses,
   onRefresh,
@@ -34,8 +40,11 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
   const [arrivals, setArrivals] = useState<any[]>([]);
   const [isLoadingArrivals, setIsLoadingArrivals] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'map' | 'lines' | 'feeds'>('map');
+  const [busSearchQuery, setBusSearchQuery] = useState('');
+  const [activeTab, setActiveTab] = useState<'map' | 'lines' | 'buses' | 'feeds'>('map');
   const [selectedBorough, setSelectedBorough] = useState<string>('All');
+  const [selectedBusBorough, setSelectedBusBorough] = useState<string>('All');
+  const [expandedBusId, setExpandedBusId] = useState<string | null>(null);
 
   useEffect(() => {
     if (selectedStation) {
@@ -62,6 +71,14 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
     return matchesSearch && matchesBorough;
   });
 
+  const filteredBuses = busLines.filter(b => {
+    const matchesSearch = b.id.toLowerCase().includes(busSearchQuery.toLowerCase()) ||
+      b.name.toLowerCase().includes(busSearchQuery.toLowerCase()) ||
+      b.stops.some(s => s.name.toLowerCase().includes(busSearchQuery.toLowerCase()));
+    const matchesBorough = selectedBusBorough === 'All' || b.borough === selectedBusBorough;
+    return matchesSearch && matchesBorough;
+  });
+
   return (
     <div className="space-y-6 pb-20 md:pb-8">
       {/* Header */}
@@ -83,7 +100,13 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
             onClick={() => setActiveTab('lines')}
             className={`px-3 py-1.5 text-xs font-semibold rounded ${activeTab === 'lines' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
           >
-            Line Statuses ({transitLines.length})
+            Subway Lines ({transitLines.length})
+          </button>
+          <button
+            onClick={() => setActiveTab('buses')}
+            className={`px-3 py-1.5 text-xs font-semibold rounded ${activeTab === 'buses' ? 'bg-white text-text-primary shadow-sm' : 'text-text-secondary'}`}
+          >
+            Bus Routes ({busLines.length})
           </button>
           <button
             onClick={() => setActiveTab('feeds')}
@@ -301,6 +324,127 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* BUS ROUTES TAB */}
+      {activeTab === 'buses' && (
+        <div className="bg-surface rounded-card border border-slate-200/90 shadow-card p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-text-primary">MTA Regional Bus Routes</h2>
+              <p className="text-xs text-text-secondary mt-0.5">
+                Select Bus Service (SBS), Local, and Airport Connections
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {['All', 'Manhattan', 'Brooklyn', 'Queens', 'Bronx', 'Staten Island'].map((b) => (
+                <button
+                  key={b}
+                  onClick={() => setSelectedBusBorough(b)}
+                  className={`px-2.5 py-1 text-xs rounded-full font-medium transition ${
+                    selectedBusBorough === b
+                      ? 'bg-accent text-white shadow-sm'
+                      : 'bg-slate-100 text-text-secondary hover:bg-slate-200'
+                  }`}
+                >
+                  {b}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Search bar */}
+          <div className="relative">
+            <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search bus line (e.g. M15-SBS, M34-SBS, B44), street, or stop..."
+              value={busSearchQuery}
+              onChange={(e) => setBusSearchQuery(e.target.value)}
+              className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-subtle text-xs text-text-primary focus:outline-none focus:ring-2 focus:ring-accent"
+            />
+          </div>
+
+          {/* Bus Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-2">
+            {filteredBuses.map((bus) => {
+              const isExpanded = expandedBusId === bus.id;
+              const isSBS = bus.serviceType === 'SBS';
+
+              return (
+                <div
+                  key={bus.id}
+                  className="p-4 rounded-xl border border-slate-200/90 bg-white hover:border-slate-300 transition shadow-sm space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5">
+                      <BusBadge line={bus.id} size="md" />
+                      <div>
+                        <div className="text-xs font-bold text-text-primary leading-tight">{bus.name}</div>
+                        <div className="flex items-center gap-2 mt-0.5">
+                          <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">{bus.borough}</span>
+                          <span className="text-[10px] text-slate-400">•</span>
+                          <span className="text-[10px] text-slate-500">Every {bus.headwayMinutes} min</span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                        isSBS ? 'bg-sky-100 text-sky-800' : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      {bus.serviceType === 'SBS' ? 'Select Bus' : 'Local'}
+                    </span>
+                  </div>
+
+                  {bus.statusDescription && (
+                    <p className="text-[11px] text-slate-600 bg-slate-50 p-2 rounded border border-slate-100 leading-relaxed">
+                      {bus.statusDescription}
+                    </p>
+                  )}
+
+                  {/* Stops preview / toggle */}
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setExpandedBusId(isExpanded ? null : bus.id)}
+                      className="text-[11px] font-medium text-accent hover:underline flex items-center gap-1"
+                    >
+                      {isExpanded ? (
+                        <>
+                          Hide route stops <ChevronUp className="w-3 h-3" />
+                        </>
+                      ) : (
+                        <>
+                          View {bus.stops.length} major stops <ChevronDown className="w-3 h-3" />
+                        </>
+                      )}
+                    </button>
+
+                    {isExpanded && (
+                      <div className="mt-2.5 pl-3 border-l-2 border-accent/40 space-y-1.5 py-1">
+                        {bus.stops.map((stop, sIdx) => (
+                          <div key={stop.id} className="text-[11px] text-slate-700 flex items-center gap-2">
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
+                            <span>{stop.name}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {filteredBuses.length === 0 && (
+            <div className="py-8 text-center text-xs text-text-secondary">
+              No bus routes match your search criteria.
+            </div>
+          )}
         </div>
       )}
 

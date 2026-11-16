@@ -18,6 +18,7 @@ export class MemoryAndFileStore {
   private notifications: Map<string, NotificationLog> = new Map();
   private pushSubscriptions: Map<string, PushSubscriptionRecord> = new Map();
   private settings: Map<string, UserSettings> = new Map();
+  private places: Map<string, SavedPlace> = new Map();
   private storagePath: string;
 
   constructor(storageDir?: string) {
@@ -51,32 +52,66 @@ export class MemoryAndFileStore {
       demoMode: true,
     });
 
-    // Seed realistic NYC commute: Upper Manhattan (116 St Columbia) -> Grand Central - 42 St
+    // Seed default Home & Work places
+    const defaultHome: SavedPlace = {
+      id: 'place_home_default',
+      name: 'Home',
+      address: '2960 Broadway, New York, NY 10027',
+      type: 'home',
+      latitude: 40.807722,
+      longitude: -73.964110,
+      stationId: '117', // 116 St - Columbia University
+    };
+
+    const defaultWork: SavedPlace = {
+      id: 'place_work_default',
+      name: 'Work',
+      address: 'Grand Central Terminal, 89 E 42nd St, New York, NY 10017',
+      type: 'work',
+      latitude: 40.751776,
+      longitude: -73.976848,
+      stationId: '631', // Grand Central - 42 St
+    };
+
+    const defaultGym: SavedPlace = {
+      id: 'place_gym_default',
+      name: 'Gym',
+      address: '160 Columbus Ave, New York, NY 10023',
+      type: 'custom',
+      latitude: 40.7745,
+      longitude: -73.9818,
+      stationId: 'A24', // 59 St - Columbus Circle
+    };
+
+    const defaultEmpire: SavedPlace = {
+      id: 'place_empire_default',
+      name: 'Empire State Building',
+      address: '350 5th Ave, New York, NY 10118',
+      type: 'custom',
+      latitude: 40.748441,
+      longitude: -73.985664,
+      stationId: 'D17', // Herald Sq / Penn Station
+    };
+
+    this.places.set(defaultHome.id, defaultHome);
+    this.places.set(defaultWork.id, defaultWork);
+    this.places.set(defaultGym.id, defaultGym);
+    this.places.set(defaultEmpire.id, defaultEmpire);
+
+    // Seed realistic NYC commute: Upper Manhattan (Home) -> Midtown (Work)
     const commute1: SavedCommute = {
       id: 'commute_work_1',
       userId: defaultUserId,
-      label: 'Work (Grand Central)',
-      origin: {
-        id: 'place_home',
-        name: 'Upper West Side / Columbia (116 St)',
-        stationId: '117',
-        latitude: 40.807722,
-        longitude: -73.964110,
-      },
-      destination: {
-        id: 'place_work',
-        name: 'Grand Central - 42 St',
-        stationId: '631',
-        latitude: 40.751776,
-        longitude: -73.976848,
-      },
+      label: 'Home to Work',
+      origin: defaultHome,
+      destination: defaultWork,
       schedule: {
         isRecurring: true,
         daysOfWeek: [1, 2, 3, 4, 5], // Mon - Fri
         targetArrivalTime: '09:00',
         safetyBufferMinutes: 15,
       },
-      preferredModes: ['subway', 'walk'],
+      preferredModes: ['subway', 'bus', 'walk'],
       notificationsEnabled: true,
       isActive: true,
       createdAt: new Date().toISOString(),
@@ -204,6 +239,27 @@ export class MemoryAndFileStore {
     const updated = { ...current, ...updates };
     this.settings.set(userId, updated);
     return updated;
+  }
+
+  // --- Saved Places (Home, Work, Custom) ---
+  public getSavedPlaces(userId: string): SavedPlace[] {
+    return Array.from(this.places.values());
+  }
+
+  public getPlaceById(id: string, userId: string): SavedPlace | undefined {
+    return this.places.get(id);
+  }
+
+  public savePlace(place: SavedPlace): SavedPlace {
+    if (!place.id) {
+      place.id = `place_${Date.now()}`;
+    }
+    this.places.set(place.id, place);
+    return place;
+  }
+
+  public deletePlace(id: string, userId: string): boolean {
+    return this.places.delete(id);
   }
 }
 

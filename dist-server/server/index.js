@@ -21,13 +21,22 @@ app.get('/health', (_req, res) => {
     });
 });
 // Serve frontend build in production
-const clientDist = path.resolve(__dirname, '../dist');
+// Use process.cwd() so the path resolves correctly whether running from
+// server/index.ts (dev via tsx) or dist-server/server/index.js (production).
+const clientDist = path.resolve(process.cwd(), 'dist');
 app.use(express.static(clientDist));
+// SPA fallback: serve index.html for any non-API, non-asset GET request
 app.get('*', (_req, res, next) => {
+    // Don't intercept /api routes (already handled above) or requests
+    // that look like missing static assets (have a file extension).
+    if (_req.path.startsWith('/api') || /\.\w+$/.test(_req.path)) {
+        return next();
+    }
     const indexPath = path.join(clientDist, 'index.html');
     res.sendFile(indexPath, (err) => {
-        if (err)
-            next();
+        if (err) {
+            res.status(404).send('Frontend not built. Run: npm run build');
+        }
     });
 });
 const server = app.listen(PORT, () => {

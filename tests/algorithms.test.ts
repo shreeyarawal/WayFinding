@@ -166,4 +166,41 @@ describe('Algorithm & Data Structure Verification', () => {
       expect(affected).toEqual(['commute-brooklyn']);
     });
   });
+
+  describe('NYC Place Search & Geocoding Algorithms', () => {
+    it('geocodes authentic NYC numbered streets and avenues accurately', async () => {
+      const { geocodeNYCAddress } = await import('../server/transit/places.js');
+      
+      const res1 = geocodeNYCAddress('740 West End Ave');
+      expect(res1).not.toBeNull();
+      expect(res1?.borough).toBe('Manhattan');
+      expect(res1?.latitude).toBeGreaterThan(40.79);
+
+      const res2 = geocodeNYCAddress('350 5th Ave');
+      expect(res2).not.toBeNull();
+      expect(res2?.latitude).toBeCloseTo(40.748, 1);
+    });
+
+    it('searches places across saved places, landmarks, subway stations, and bus stops', async () => {
+      const { searchAllPlaces } = await import('../server/transit/places.js');
+      const { dbStore } = await import('../server/db/store.js');
+
+      const saved = dbStore.getSavedPlaces('user_default');
+
+      // 1. Search for Home
+      const homeResults = searchAllPlaces('Home', saved);
+      expect(homeResults.length).toBeGreaterThan(0);
+      expect(homeResults[0].type).toBe('saved_place');
+
+      // 2. Search for Empire State Building
+      const landmarkResults = searchAllPlaces('Empire State', saved);
+      expect(landmarkResults.length).toBeGreaterThan(0);
+      expect(landmarkResults.some(r => r.name.includes('Empire State'))).toBe(true);
+
+      // 3. Search for Bus line M15
+      const busResults = searchAllPlaces('M15', saved);
+      expect(busResults.length).toBeGreaterThan(0);
+      expect(busResults.some(r => r.type === 'bus_stop')).toBe(true);
+    });
+  });
 });
