@@ -125,4 +125,44 @@ describe('Transit Router & Alternative Recommendations', () => {
     const hasBusLeg = routes.some(r => r.legs.some(l => l.type === 'BUS'));
     expect(hasBusLeg).toBe(true);
   });
+
+  it('computes Uber and Lyft rideshare comparison with driving time and estimated price', async () => {
+    const routes = await transitRouter.planTrip({
+      originName: 'Home',
+      destinationName: 'Work',
+      targetArrivalTime: '09:00',
+      safetyBufferMinutes: 10,
+      mode: 'arrive_by',
+    });
+
+    expect(routes.length).toBeGreaterThan(0);
+    const rideshare = routes[0].rideshare;
+    expect(rideshare).toBeDefined();
+
+    // Verify Uber
+    expect(rideshare?.uber.provider).toBe('Uber');
+    expect(rideshare?.uber.estimatedDurationMinutes).toBeGreaterThan(0);
+    expect(rideshare?.uber.estimatedPriceMin).toBeGreaterThan(10);
+    expect(rideshare?.uber.deepLink).toContain('m.uber.com');
+
+    // Verify Lyft
+    expect(rideshare?.lyft.provider).toBe('Lyft');
+    expect(rideshare?.lyft.estimatedDurationMinutes).toBeGreaterThan(0);
+    expect(rideshare?.lyft.estimatedPriceMin).toBeGreaterThan(10);
+    expect(rideshare?.lyft.deepLink).toContain('lyft.com');
+  });
+
+  it('plans journey from arbitrary NYC street address or neighborhood with door-to-door walking', async () => {
+    const routes = await transitRouter.planTrip({
+      originName: 'Williamsburg',
+      destinationName: 'Central Park',
+      targetArrivalTime: '15:00',
+      mode: 'arrive_by',
+    });
+
+    expect(routes.length).toBeGreaterThan(0);
+    const top = routes[0];
+    expect(top.totalDurationMinutes).toBeGreaterThan(10);
+    expect(top.walkingMinutes).toBeGreaterThan(0);
+  });
 });

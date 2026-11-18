@@ -5,6 +5,7 @@ import { mtaFeedClient } from '../transit/feedClient.js';
 import { recurrenceEngine } from '../schedules/recurrence.js';
 import { NYC_BUS_LINES, findNearbyBusStops, getAllBusStops } from '../transit/buses.js';
 import { geocodeNYCAddress, findNearestSubwayStation } from '../transit/places.js';
+import { calculateRideshareComparison } from './rideshare.js';
 import { dbStore } from '../db/store.js';
 
 // NYC average walking speed: ~80 meters/minute (~4.8 km/h or 3.0 mph)
@@ -223,7 +224,29 @@ export class TransitRouter {
       }
     }
 
-    return routeOptions.slice(0, 4); // Return 2 to 4 comparable routes
+    // 7. Calculate Rideshare Emergency Alternative (Uber & Lyft)
+    const hasDisruption = routeOptions.some(r => r.status === 'DISRUPTED');
+    const rideshare = calculateRideshareComparison(
+      { name: originPoint.name, latitude: originPoint.latitude, longitude: originPoint.longitude },
+      { name: destPoint.name, latitude: destPoint.latitude, longitude: destPoint.longitude },
+      routeOptions[0]?.totalDurationMinutes || 30,
+      hasDisruption
+    );
+
+    for (const r of routeOptions) {
+      r.rideshare = rideshare;
+    }
+
+    // Ensure diverse options (both Subway and Bus) if both are available
+    let diverseOptions = routeOptions.slice(0, 4);
+    const hasBusInTop = diverseOptions.some(r => r.legs.some(l => l.type === 'BUS'));
+    const bestBus = routeOptions.find(r => r.legs.some(l => l.type === 'BUS'));
+
+    if (preferredModes.includes('bus') && bestBus && !hasBusInTop && diverseOptions.length >= 3) {
+      diverseOptions[diverseOptions.length - 1] = bestBus;
+    }
+
+    return diverseOptions;
   }
 
   /**

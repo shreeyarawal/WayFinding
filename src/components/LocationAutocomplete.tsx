@@ -11,7 +11,9 @@ import {
   Briefcase, 
   Building2, 
   Bus, 
-  Train 
+  Train,
+  Navigation,
+  Compass
 } from 'lucide-react';
 
 interface LocationAutocompleteProps {
@@ -187,13 +189,14 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
         )}
       </div>
 
-      {isOpen && results.length > 0 && (
-        <div className="absolute z-50 w-full mt-1.5 bg-white border border-slate-200 rounded-card shadow-lifted max-h-72 overflow-y-auto overflow-x-hidden py-1 divide-y divide-slate-100">
+      {isOpen && (
+        <div className="absolute z-50 w-full mt-1.5 bg-white border border-slate-200 rounded-card shadow-lifted max-h-80 overflow-y-auto overflow-x-hidden py-1 divide-y divide-slate-100">
           {results.map((place, idx) => {
             const isSaved = place.type === 'saved_place';
             const isSubway = place.type === 'station';
             const isBus = place.type === 'bus_stop';
             const isLandmark = place.type === 'landmark';
+            const isAddress = place.type === 'address';
 
             return (
               <button
@@ -218,13 +221,15 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
                       <Train className="w-4 h-4 text-blue-600" />
                     ) : isBus ? (
                       <Bus className="w-4 h-4 text-cyan-600" />
+                    ) : isAddress ? (
+                      <Navigation className="w-4 h-4 text-emerald-600" />
                     ) : (
                       <Building2 className="w-4 h-4 text-slate-600" />
                     )}
                   </div>
 
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-semibold text-text-primary truncate">{place.name}</span>
                       {isSaved && (
                         <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-blue-100 text-blue-800 uppercase tracking-tight">
@@ -234,6 +239,16 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
                       {isBus && (
                         <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-cyan-100 text-cyan-800 uppercase tracking-tight">
                           Bus Stop
+                        </span>
+                      )}
+                      {isAddress && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 uppercase tracking-tight">
+                          Street Address
+                        </span>
+                      )}
+                      {isLandmark && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-purple-100 text-purple-800 uppercase tracking-tight">
+                          Landmark
                         </span>
                       )}
                     </div>
@@ -267,6 +282,27 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
               </button>
             );
           })}
+
+          {results.length === 0 && query.trim().length > 0 && (
+            <div className="p-3">
+              <button
+                type="button"
+                onClick={() => {
+                  onChange(query.trim(), undefined);
+                  setIsOpen(false);
+                }}
+                className="w-full text-left p-2.5 rounded-lg bg-slate-50 hover:bg-blue-50/80 transition flex items-center gap-2.5 border border-slate-100"
+              >
+                <div className="p-1.5 rounded-full bg-blue-100 text-accent shrink-0">
+                  <Navigation className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-text-primary">Use exact location: "{query.trim()}"</div>
+                  <div className="text-[11px] text-text-secondary">Direct address geocoding with walking directions to nearest transit</div>
+                </div>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -97,11 +97,14 @@ export function App() {
   const handlePlanTrip = async (payload: {
     originName: string;
     originStationId?: string;
+    originCoordinates?: { latitude: number; longitude: number };
     destinationName: string;
     destinationStationId?: string;
+    destinationCoordinates?: { latitude: number; longitude: number };
     targetArrivalTime: string;
     mode: 'arrive_by' | 'leave_now';
     safetyBufferMinutes: number;
+    preferredModes?: ('subway' | 'bus' | 'walk')[];
   }) => {
     setIsLoading(true);
     try {
@@ -124,11 +127,14 @@ export function App() {
       const routes = await api.planTrip({
         originStationId: commute.origin.stationId,
         originName: commute.origin.name,
+        originCoordinates: commute.origin.latitude && commute.origin.longitude ? { latitude: commute.origin.latitude, longitude: commute.origin.longitude } : undefined,
         destinationStationId: commute.destination.stationId,
         destinationName: commute.destination.name,
+        destinationCoordinates: commute.destination.latitude && commute.destination.longitude ? { latitude: commute.destination.latitude, longitude: commute.destination.longitude } : undefined,
         targetArrivalTime: commute.schedule.targetArrivalTime,
         safetyBufferMinutes: commute.schedule.safetyBufferMinutes,
         mode: 'arrive_by',
+        preferredModes: commute.preferredModes,
       });
       setActiveTripRoutes(routes);
       setActiveTripOrigin(commute.origin.name);

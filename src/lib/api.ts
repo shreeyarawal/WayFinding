@@ -82,8 +82,10 @@ export const api = {
   // Trip Planning
   planTrip: async (payload: {
     originStationId?: string;
+    originCoordinates?: { latitude: number; longitude: number };
     originName: string;
     destinationStationId?: string;
+    destinationCoordinates?: { latitude: number; longitude: number };
     destinationName: string;
     targetArrivalTime?: string;
     departureTime?: string;

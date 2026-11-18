@@ -13,7 +13,10 @@ import {
   AlertTriangle, 
   ShieldCheck, 
   Bus,
-  Train
+  Train,
+  Zap,
+  ExternalLink,
+  Car
 } from 'lucide-react';
 
 interface TripPlannerViewProps {
@@ -165,9 +168,116 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                         ))}
                     </div>
                   </div>
+
+                  {/* Door-to-Door Walk Explainer */}
+                  {route.legs.some(l => l.type === 'WALK') && (
+                    <div className="mt-2.5 pt-2 border-t border-slate-100 flex items-center gap-1.5 text-[11px] text-slate-600 font-medium">
+                      <Footprints className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span>
+                        Door-to-door access: ~{route.legs[0]?.type === 'WALK' ? route.legs[0].durationMinutes : 5} min walk to boarding point · {route.walkingMinutes} min total walking
+                      </span>
+                    </div>
+                  )}
                 </div>
               );
             })}
+
+            {/* Rideshare Comparison Module (Uber & Lyft) */}
+            {selectedRoute.rideshare && (
+              <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 text-white rounded-card p-5 sm:p-6 shadow-card border border-slate-700/80 space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-amber-400 text-slate-950 shadow-sm">
+                      <Zap className="w-5 h-5 fill-slate-950" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-bold text-white tracking-tight">Rideshare Backup Alternative</h3>
+                        {selectedRoute.rideshare.recommendedWhenDelayed && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 uppercase tracking-tight">
+                            Recommended
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-300 mt-0.5">
+                        Instant car pickup if trains or buses are delayed · {selectedRoute.rideshare.drivingDistanceMiles} mi driving distance
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="text-right shrink-0">
+                    <div className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">Drive Time</div>
+                    <div className="text-xl font-extrabold text-white">~{selectedRoute.rideshare.uber.estimatedDurationMinutes} min</div>
+                  </div>
+                </div>
+
+                {/* Delay Warning and Time Savings Banner */}
+                {selectedRoute.status === 'DISRUPTED' && (
+                  <div className="p-3 rounded-lg bg-red-950/70 border border-red-500/50 text-red-200 text-xs flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                      <span>Transit delays detected on this route. Rideshare arrives ~{selectedRoute.rideshare.uber.timeSavingsMinutes || 18} min faster!</span>
+                    </div>
+                    <span className="font-extrabold text-emerald-400 whitespace-nowrap">Save ~{selectedRoute.rideshare.uber.timeSavingsMinutes || 18} min</span>
+                  </div>
+                )}
+
+                {/* Uber & Lyft Comparison Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  {/* Uber Card */}
+                  <div className="p-3.5 rounded-xl bg-slate-800/90 border border-slate-700/80 flex items-center justify-between gap-3 hover:border-slate-500 transition">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-sm text-white tracking-wide">Uber</span>
+                        <span className="text-[11px] text-slate-400">· {selectedRoute.rideshare.uber.serviceName}</span>
+                      </div>
+                      <div className="text-xs text-slate-300 mt-0.5">
+                        Arrive by ~{selectedRoute.rideshare.uber.arrivalTime}
+                      </div>
+                      <div className="text-base font-extrabold text-amber-400 mt-1">
+                        ${selectedRoute.rideshare.uber.estimatedPriceMin} – ${selectedRoute.rideshare.uber.estimatedPriceMax}
+                      </div>
+                    </div>
+
+                    <a
+                      href={selectedRoute.rideshare.uber.deepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 active:bg-slate-200 text-slate-950 text-xs font-bold rounded-lg shadow-sm transition"
+                    >
+                      <span>Open Uber</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+
+                  {/* Lyft Card */}
+                  <div className="p-3.5 rounded-xl bg-slate-800/90 border border-slate-700/80 flex items-center justify-between gap-3 hover:border-slate-500 transition">
+                    <div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-bold text-sm text-[#FF00BF] tracking-wide">Lyft</span>
+                        <span className="text-[11px] text-slate-400">· {selectedRoute.rideshare.lyft.serviceName}</span>
+                      </div>
+                      <div className="text-xs text-slate-300 mt-0.5">
+                        Arrive by ~{selectedRoute.rideshare.lyft.arrivalTime}
+                      </div>
+                      <div className="text-base font-extrabold text-[#FF00BF] mt-1">
+                        ${selectedRoute.rideshare.lyft.estimatedPriceMin} – ${selectedRoute.rideshare.lyft.estimatedPriceMax}
+                      </div>
+                    </div>
+
+                    <a
+                      href={selectedRoute.rideshare.lyft.deepLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#FF00BF] hover:bg-[#E000A8] active:bg-[#C40093] text-white text-xs font-bold rounded-lg shadow-sm transition"
+                    >
+                      <span>Open Lyft</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Right Column: Detailed Itinerary Breakdown */}

@@ -120,6 +120,26 @@ export interface LegStep {
   source: DataSourceType;
 }
 
+export interface RideshareEstimate {
+  provider: 'Uber' | 'Lyft';
+  serviceName: string; // e.g. "UberX", "Lyft Standard"
+  estimatedDurationMinutes: number;
+  departureTime: string;
+  arrivalTime: string;
+  estimatedPriceMin: number;
+  estimatedPriceMax: number;
+  currency: string;
+  deepLink: string;
+  timeSavingsMinutes?: number;
+}
+
+export interface RideshareComparison {
+  uber: RideshareEstimate;
+  lyft: RideshareEstimate;
+  recommendedWhenDelayed: boolean;
+  drivingDistanceMiles: number;
+}
+
 export interface RouteOption {
   id: string;
   summary: string; // "1 Train direct" or "L -> 4/5 with 1 transfer"
@@ -136,6 +156,7 @@ export interface RouteOption {
   dataSource: DataSourceType;
   freshnessTimestamp: string;
   activeAlerts: ServiceAlert[];
+  rideshare?: RideshareComparison;
 }
 
 export interface TripRequest {

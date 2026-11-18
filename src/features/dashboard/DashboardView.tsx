@@ -21,7 +21,9 @@ import {
   Briefcase,
   Layers,
   Bus,
-  Train
+  Train,
+  Zap,
+  ExternalLink
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -33,8 +35,10 @@ interface DashboardViewProps {
   onPlanTrip: (payload: {
     originName: string;
     originStationId?: string;
+    originCoordinates?: { latitude: number; longitude: number };
     destinationName: string;
     destinationStationId?: string;
+    destinationCoordinates?: { latitude: number; longitude: number };
     targetArrivalTime: string;
     mode: 'arrive_by' | 'leave_now';
     safetyBufferMinutes: number;
@@ -63,8 +67,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Quick trip planner state
   const [originName, setOriginName] = useState('');
   const [originStationId, setOriginStationId] = useState<string | undefined>();
+  const [originCoords, setOriginCoords] = useState<{ latitude: number; longitude: number } | undefined>();
   const [destName, setDestName] = useState('');
   const [destStationId, setDestStationId] = useState<string | undefined>();
+  const [destCoords, setDestCoords] = useState<{ latitude: number; longitude: number } | undefined>();
   const [planMode, setPlanMode] = useState<'arrive_by' | 'leave_now'>('arrive_by');
   const [targetTime, setTargetTime] = useState('09:00');
   const [bufferMinutes, setBufferMinutes] = useState(10);
@@ -81,8 +87,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     onPlanTrip({
       originName,
       originStationId,
+      originCoordinates: originCoords,
       destinationName: destName,
       destinationStationId: destStationId,
+      destinationCoordinates: destCoords,
       targetArrivalTime: targetTime,
       mode: planMode,
       safetyBufferMinutes: bufferMinutes,
@@ -178,17 +186,44 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           {/* Disruption Alert & Side-by-Side Alternative Banner */}
-          {isDisrupted && evaluation.alternativeRoute && (
-            <div className="mb-4 p-3.5 rounded-lg bg-red-50 border border-red-200">
+          {isDisrupted && (
+            <div className="mb-4 p-3.5 rounded-lg bg-red-50 border border-red-200 space-y-2.5">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                 <div className="text-xs flex-1">
                   <div className="font-bold text-red-900">{evaluation.statusMessage}</div>
-                  <div className="text-red-700 mt-1">
-                    Viable alternative via <span className="font-semibold">{evaluation.alternativeRoute.summary}</span> gets you there by <span className="font-bold underline">{evaluation.alternativeRoute.arrivalTime}</span>.
-                  </div>
+                  {evaluation.alternativeRoute && (
+                    <div className="text-red-700 mt-1">
+                      Viable transit alternative via <span className="font-semibold">{evaluation.alternativeRoute.summary}</span> gets you there by <span className="font-bold underline">{evaluation.alternativeRoute.arrivalTime}</span>.
+                    </div>
+                  )}
                 </div>
               </div>
+
+              {/* Instant Rideshare (Uber / Lyft) Recommendation */}
+              {evaluation.chosenRoute.rideshare && (
+                <div className="pt-2 border-t border-red-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 text-slate-800">
+                    <span className="p-1 rounded bg-slate-900 text-amber-300">
+                      <Zap className="w-3.5 h-3.5 fill-amber-300" />
+                    </span>
+                    <span className="font-bold text-slate-900">Fast Rideshare Alternative:</span>
+                    <span className="text-slate-600">
+                      Uber/Lyft takes ~{evaluation.chosenRoute.rideshare.uber.estimatedDurationMinutes} min (~${evaluation.chosenRoute.rideshare.uber.estimatedPriceMin})
+                    </span>
+                  </div>
+
+                  <a
+                    href={evaluation.chosenRoute.rideshare.uber.deepLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-bold text-accent hover:text-accent-hover underline"
+                  >
+                    <span>Order Uber / Lyft</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              )}
             </div>
           )}
 
@@ -288,9 +323,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               placeholder="e.g. Home, 740 West End Ave, or Times Sq"
               value={originName}
               savedPlaces={savedPlaces}
-              onChange={(name, id) => {
+              onChange={(name, id, coords) => {
                 setOriginName(name);
                 setOriginStationId(id);
+                setOriginCoords(coords);
               }}
               required
             />
@@ -300,9 +336,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               placeholder="e.g. Work, 350 5th Ave, or Grand Central"
               value={destName}
               savedPlaces={savedPlaces}
-              onChange={(name, id) => {
+              onChange={(name, id, coords) => {
                 setDestName(name);
                 setDestStationId(id);
+                setDestCoords(coords);
               }}
               required
             />
