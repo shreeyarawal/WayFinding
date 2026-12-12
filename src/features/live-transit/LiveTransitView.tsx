@@ -208,7 +208,7 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
                     <span className="text-xs font-bold uppercase tracking-wider text-text-secondary">
                       Live Train Arrivals (GTFS-RT)
                     </span>
-                    <DataSourceBadge source="OFFICIAL_LIVE" />
+                    <DataSourceBadge source={arrivals[0]?.source || 'SCHEDULED'} />
                   </div>
 
                   {isLoadingArrivals ? (

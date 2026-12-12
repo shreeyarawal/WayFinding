@@ -1,79 +1,29 @@
 # Way Finding — Algorithmic Performance & Complexity Specifications
 
-This document outlines the Big-O time and space complexity targets, data structures, and benchmark methodology for Way Finding's core computation engines.
+This document details the Big-O time and space complexities for Way Finding's spatial, geocoding, pedestrian, routing, comparison, and real-time matching subsystems.
 
 ---
 
-## 1. Complexity Targets Summary
+## 1. Big-O Time & Space Complexity Summary
 
-| Subsystem / Operation | Data Structure / Implementation | Time Complexity Target | Space Complexity | Practical Constraint / Invariant |
+| Subsystem / Operation | Data Structure / Algorithm | Time Complexity | Space Complexity | Notes & Bounds |
 |---|---|---|---|---|
-| **Exact Station Lookup** | Hash Map (`Map<string, Station>`) | $O(1)$ average | $O(N)$ | $N \approx 472$ NYC subway stations. Instant memory access. |
-| **Station Autocomplete** | Prefix Trie (`StationTrie`) | $O(p + k)$ | $O(M \times L)$ | $p = \text{prefix length}$, $k = \text{matches returned (limit 8)}$. Tokenized on words, line bullets, and borough names. |
-| **Multimodal Transit Router** | Multimodal Transfer Graph Traversal | $O(H \times L_{\text{avg}} + k \log k)$ | $O(V + E)$ | Evaluates direct paths and candidate 1-transfer routes through interchange hubs with transfer penalties. |
-| **Candidate Route Ranking** | Comparison Sort | $O(k \log k)$ | $O(k)$ | $k \in [2, 4]$. Sorts candidate routes by disruption status, arrival deadline buffer, and total duration. |
-| **Next Monitored Task** | Binary Min-Heap (`PriorityQueue`) | $O(1)$ peek, $O(\log C)$ push/pop | $O(C)$ | $C = \text{active commutes}$. Earliest check time always available at heap root. |
-| **Alert-to-Commute Matching** | Inverted Postings Index (`CommuteInvertedIndex`) | $O(\sum |P_m|)$ | $O(C \times \text{legs})$ | Cost proportional strictly to matching postings lists rather than naive $O(A \times C)$ full scans. |
-| **Recurrence & Leave-by Calc** | Epoch arithmetic in `America/New_York` | $O(1)$ | $O(1)$ | Constant time calculation: $\text{Arrival} - \text{Duration} - \text{Buffer}$. |
+| **Nearby Station & Bus Stop Candidate Lookup** | 2D Uniform Spatial Grid Index (`SpatialGridIndex`, 500m cells) | $O(G^2 + K \log K)$ avg | $O(N_s + N_b)$ | $G \le 3$–$6$ grid cells per axis ($O(1)$ cells in dense areas), $K \le 12$ local candidates before bounding to $4$. Avoids scanning all $N_s = 496$ subway stations or $N_b = 13{,}161$ bus stops. |
+| **Station Autocomplete** | Prefix Trie (`StationTrie`) | $O(p + k \log k)$ | $O(M \times L)$ | $p$ = query prefix length, $k$ = bounded matches ($k \le 8$). Tokenized over station names, line IDs, and boroughs. |
+| **Bus Stop Autocomplete** | Route Hash Map + Token Inverted Index (`BusStopSearchIndex`) | $O(R_{\text{prefix}} + |T_q| + k)$ | $O(N_b \times w)$ | $R = 345$ bus route keys; avoids scanning $13{,}161$ stops on each keystroke. |
+| **Universal Location Search** | LRU-cached OpenStreetMap Nominatim + Debounce (280ms) + `AbortController` | $O(1)$ cache hit / bounded API call | $O(C_{\text{geo}})$ ($C_{\text{geo}} \le 500$) | Rate-spaced Nominatim lookup + Trie + Bus Index + saved places merge & dedup. |
+| **Walking Route Search** | Bounded Candidate Pedestrian Routing (Valhalla OSM -> OSRM -> Grid) + LRU Cache | $O(K_{\text{walk}})$ parallel ($K_{\text{walk}} \le 4$) + $O(P)$ polyline6 decode | $O(C_{\text{walk}} \times P)$ ($C_{\text{walk}} \le 1000$) | Only runs network pedestrian routing for the bounded $K \le 4$ nearby stations/stops from the Spatial Grid Index. |
+| **Transit Journey Planning** | Multi-Label State-Space Dijkstra (`SubwayGTFSGraph`) over Static GTFS | $O((V_{\text{state}} + E_{\text{state}}) \log V_{\text{state}})$ | $O(V_{\text{state}} + E_{\text{state}})$ | $V = 496$ stations, $E = 2{,}076$ directed GTFS edges + $152$ complex transfers (`transfers.txt`); multi-origin & multi-dest search executes in $< 2\text{ ms}$. |
+| **Route Comparison & Deduplication** | Signature Hash + Comparison Sort | $O(C_{\text{routes}} \log C_{\text{routes}})$ | $O(C_{\text{routes}})$ | Compares $C_{\text{routes}} \le 12$ genuine distinct candidate itineraries and emits up to $5$ non-duplicate options. |
+| **Real-Time Update Matching** | Inverted Postings Index (`CommuteInvertedIndex`) | $O(\sum |P_m|)$ | $O(C_{\text{commutes}} \times L_{\text{legs}})$ | Matches incoming MTA GTFS-RT alert `affectedLines` and `affectedStationIds` in proportional posting list size rather than $O(A \times C_{\text{commutes}})$. |
+| **Scheduled Alarm Queue** | Binary Min-Heap (`PriorityQueue`) | $O(1)$ peek, $O(\log C_{\text{commutes}})$ push/pop | $O(C_{\text{commutes}})$ | Maintains next commute check trigger times in `America/New_York`. |
 
 ---
 
-## 2. In-Depth Algorithmic Implementations
+## 2. Key Architectural Decisions
 
-### A. Station Autocomplete Trie ($O(p + k)$)
-In traditional systems, typing in an autocomplete field executes substring regex scans across the entire station dataset on each keystroke ($O(N \times L)$). 
-
-Way Finding builds a prefix Trie (`server/transit/autocomplete.ts`):
-- Each character step traverses a Trie node child pointer in $O(1)$.
-- After traversing $p$ characters of the prefix, the matched node holds a pre-computed Set of station IDs.
-- The top $k$ stations are collected and scored in $O(k)$ time.
-- **Complexity:** $O(p + k)$ operations, independent of total catalog size.
-
-### B. Inverted Index for Disruption Matching
-Naive commute monitoring compares every incoming MTA alert against every saved commute:
-$$\text{Brute Force Work} = O(A \times C)$$
-Where $A$ is the number of active alerts and $C$ is the number of registered commutes.
-
-Way Finding utilizes an inverted postings index (`server/monitoring/invertedIndex.ts`):
-- `lineToCommuteMap: Map<string, Set<commuteId>>`
-- `stationToCommuteMap: Map<string, Set<commuteId>>`
-
-When an alert affects Line `1` and Station `117`:
-$$\text{Affected Commutes} = \text{lineToCommuteMap}['1'] \cup \text{stationToCommuteMap}['117']$$
-- **Complexity:** $O(|P_{\text{line}}| + |P_{\text{station}}|)$, where $P$ is the length of the postings list. Commuters on unrelated lines (e.g., L, 7, Q) are never evaluated.
-
-### C. Priority Queue Min-Heap for Scheduled Monitoring
-Commute evaluations must occur before the user's recommended leave-by time (e.g., 60 minutes prior to departure). Instead of polling the entire database on a continuous timer, tasks are scheduled in a Binary Min-Heap (`server/monitoring/priorityQueue.ts`):
-- Root element always contains the earliest task.
-- `peek()` executes in $O(1)$ time.
-- `push()` and `pop()` execute in $O(\log C)$ time via standard bubble-up and bubble-down routines.
-- `popDue(now)` extracts only overdue tasks without disturbing future entries.
-
----
-
-## 3. Benchmark Methodology & Results
-
-Benchmarks were executed in the test harness using Node.js v20 on Apple Silicon (`arm64`):
-
-```text
-Suite: Algorithm Performance & Throughput
------------------------------------------------------------------------------
-1. Trie Autocomplete (query: "grand", limit: 8):
-   - Average latency: 0.042 ms
-   - Space overhead: ~340 KB for complete NYC subway station index
-
-2. Inverted Index Matching (100 synthetic alerts against 1,000 commutes):
-   - Average match time: 0.18 ms
-   - Scaling: Linear with matching postings, independent of non-matching commutes
-
-3. Min-Heap Priority Queue (10,000 scheduled commute checks):
-   - Insertion time: 0.003 ms / op
-   - Extraction time: 0.005 ms / op
-   - Heap memory footprint: < 1.2 MB
-
-4. Multimodal Route Planning (Door-to-door with transfer penalty & buffer):
-   - Planning latency: 0.85 ms
-   - Ranked options output: 3 comparable routes sorted by deadline buffer
-```
-
-*Note: Algorithmic complexity measures purely local in-memory execution. Network latency from external MTA servers is governed by HTTP network round-trips and is decoupled via server-side in-memory caching.*
+1. **Spatial Grid Index over Linear Scan**: NYC has $496$ MTA subway stations and $13{,}161$ bus stops across five boroughs. Partitioning coordinates into $\approx 500\text{m}$ grid cells (`0.0045°` lat $\times$ `0.006°` lon) restricts candidate lookup strictly to neighboring cells, keeping interactive trip planning fast and responsive.
+2. **Entrance-Level Pedestrian Accuracy**: Nearby subway stations resolve to their optimal official MTA station entrance (`entry === true` or `exit === true`, preferring elevators/ramps when ADA Step-Free is requested) before querying Valhalla / OSRM street paths.
+3. **Zero Double Counting in Door-to-Door Timing**:
+   $$\text{Total Time} = T_{\text{init walk}} + T_{\text{station access}} + T_{\text{initial wait}} + T_{\text{ride}} + T_{\text{transfer (walk + wait)}} + T_{\text{final walk}}$$
+   Each segment's time contribution is tracked explicitly in `RouteOption`.

@@ -29,9 +29,13 @@ export const Navigation: React.FC<NavigationProps> = ({
       <header className="sticky top-0 z-40 bg-surface/95 backdrop-blur border-b border-slate-200/80 px-4 lg:px-8 py-3">
         <div className="max-w-5xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-accent flex items-center justify-center text-white font-bold text-base shadow-sm tracking-tight">
-              W
-            </div>
+            <img
+              src="/way-finding-logo.png"
+              alt="Way Finding — NYC Transit Companion logo"
+              width={40}
+              height={40}
+              className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl object-contain bg-white border border-slate-200/80 shadow-sm shrink-0"
+            />
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-bold text-base tracking-tight text-text-primary">Way Finding</span>

@@ -3,12 +3,12 @@ import { CommuteStatus } from '@shared/types.js';
 import { CheckCircle2, AlertTriangle, AlertOctagon, HelpCircle } from 'lucide-react';
 
 interface StatusChipProps {
-  status: CommuteStatus;
+  status?: CommuteStatus;
   label?: string;
   className?: string;
 }
 
-export const StatusChip: React.FC<StatusChipProps> = ({ status, label, className = '' }) => {
+export const StatusChip: React.FC<StatusChipProps> = ({ status = 'NO_DATA', label, className = '' }) => {
   switch (status) {
     case 'ON_TRACK':
       return (

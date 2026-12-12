@@ -1,0 +1,26 @@
+{
+  "name": "Way Finding — NYC Transit Companion",
+  "short_name": "Way Finding",
+  "description": "Real-Time NYC Transit Companion: Know when to leave, whether your route is viable, and the best alternative.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#2563EB",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/way-finding-logo.png",
+      "sizes": "1254x1254",
+      "type": "image/png"
+    }
+  ]
+}

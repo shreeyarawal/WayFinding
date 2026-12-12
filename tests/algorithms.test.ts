@@ -188,17 +188,17 @@ describe('Algorithm & Data Structure Verification', () => {
       const saved = dbStore.getSavedPlaces('user_default');
 
       // 1. Search for Home
-      const homeResults = searchAllPlaces('Home', saved);
+      const homeResults = await searchAllPlaces('Home', saved);
       expect(homeResults.length).toBeGreaterThan(0);
       expect(homeResults[0].type).toBe('saved_place');
 
       // 2. Search for Empire State Building
-      const landmarkResults = searchAllPlaces('Empire State', saved);
+      const landmarkResults = await searchAllPlaces('Empire State', saved);
       expect(landmarkResults.length).toBeGreaterThan(0);
       expect(landmarkResults.some(r => r.name.includes('Empire State'))).toBe(true);
 
       // 3. Search for Bus line M15
-      const busResults = searchAllPlaces('M15', saved);
+      const busResults = await searchAllPlaces('M15', saved);
       expect(busResults.length).toBeGreaterThan(0);
       expect(busResults.some(r => r.type === 'bus_stop')).toBe(true);
     });

@@ -55,49 +55,94 @@ export class CommuteMonitorService {
     }
   }
 
+  public buildNoDataEvaluation(commute: SavedCommute, message: string): CommuteEvaluation {
+    const now = new Date().toISOString();
+    return {
+      commuteId: commute.id,
+      evaluatedAt: now,
+      nextScheduledDate: now.split('T')[0],
+      targetArrivalTime: commute.schedule.targetArrivalTime,
+      recommendedLeaveTime: commute.schedule.targetArrivalTime,
+      estimatedArrivalTime: commute.schedule.targetArrivalTime,
+      deadlineDeltaMinutes: 0,
+      status: 'NO_DATA',
+      statusMessage: message,
+      activeAlerts: [],
+      isMaterialChange: false,
+      dataSource: 'STALE_UNAVAILABLE',
+    };
+  }
+
   /**
-   * Evaluates a single commute against live transit feeds and schedules
+   * Evaluates a single commute against live transit feeds, full door-to-door walking + station access + waiting + riding, and schedules
    */
   public async evaluateCommute(commute: SavedCommute): Promise<CommuteEvaluation> {
     const nextOcc = recurrenceEngine.getNextOccurrence(commute.schedule);
 
-    // Run router for origin -> destination with target arrival time
+    // Run full door-to-door multimodal router using exact origin/destination coordinates & preferred modes
     const routes = await transitRouter.planTrip({
       originStationId: commute.origin.stationId,
+      originCoordinates:
+        commute.origin.latitude && commute.origin.longitude
+          ? { latitude: commute.origin.latitude, longitude: commute.origin.longitude }
+          : undefined,
       originName: commute.origin.name,
       destinationStationId: commute.destination.stationId,
+      destinationCoordinates:
+        commute.destination.latitude && commute.destination.longitude
+          ? { latitude: commute.destination.latitude, longitude: commute.destination.longitude }
+          : undefined,
       destinationName: commute.destination.name,
       targetArrivalTime: commute.schedule.targetArrivalTime,
       targetDate: nextOcc.dateString,
       safetyBufferMinutes: commute.schedule.safetyBufferMinutes,
       mode: 'arrive_by',
+      preferredModes: commute.preferredModes,
     });
 
-    const chosenRoute = routes[0];
+    // If the user's primary pinned station/regular route is disrupted while an alternate station/line bypass exists,
+    // surface the disruption clearly on chosenRoute and recommend the clean bypass in alternativeRoute.
+    const disruptedPrimary = commute.origin.stationId
+      ? routes.find(r => r.status === 'DISRUPTED' && r.boardingStationId === commute.origin.stationId)
+      : routes.find(r => r.status === 'DISRUPTED');
+
+    const cleanAlternative = routes.find(r => r.status === 'ON_TRACK');
+    let chosenRoute = routes[0];
+    if (!chosenRoute) {
+      return this.buildNoDataEvaluation(
+        commute,
+        'Live transit route timing is temporarily unavailable for this trip.'
+      );
+    }
+
     let alternativeRoute: RouteOption | undefined = undefined;
 
-    // If the top route is disrupted or direct route is disrupted, pick best clean alternative
-    if (chosenRoute.status === 'DISRUPTED' || chosenRoute.status === 'DELAY_RISK') {
-      const viableAlternative = routes.find(r => r.id !== chosenRoute.id && r.status === 'ON_TRACK')
-        || routes.find(r => r.id !== chosenRoute.id);
+    if (disruptedPrimary && cleanAlternative && disruptedPrimary.id !== cleanAlternative.id) {
+      chosenRoute = disruptedPrimary;
+      alternativeRoute = cleanAlternative;
+    } else if (chosenRoute.status === 'DISRUPTED' || chosenRoute.status === 'DELAY_RISK') {
+      const viableAlternative =
+        routes.find(r => r.id !== chosenRoute.id && r.status === 'ON_TRACK') ||
+        routes.find(r => r.id !== chosenRoute.id);
       if (viableAlternative) {
         alternativeRoute = viableAlternative;
       }
     }
 
-    const { leaveByEpoch, recommendedLeaveTime } = recurrenceEngine.calculateLeaveBy(
+    const activeRouteForLeaveTime = alternativeRoute && chosenRoute.status === 'DISRUPTED' ? alternativeRoute : chosenRoute;
+    const { recommendedLeaveTime } = recurrenceEngine.calculateLeaveBy(
       nextOcc.targetArrivalEpoch,
-      chosenRoute.totalDurationMinutes,
+      activeRouteForLeaveTime.totalDurationMinutes,
       commute.schedule.safetyBufferMinutes
     );
 
     const delta = chosenRoute.minutesDifferenceFromDeadline;
-    let statusMessage = `On track. Leave at ${recommendedLeaveTime} to reach destination at ${chosenRoute.arrivalTime}.`;
+    let statusMessage = `On track (${chosenRoute.totalDurationMinutes}m door-to-door incl. ${chosenRoute.walkingMinutes}m walk). Leave at ${recommendedLeaveTime} to reach destination at ${chosenRoute.arrivalTime}.`;
 
     if (chosenRoute.status === 'DISRUPTED') {
       statusMessage = `Route disrupted: ${chosenRoute.summary}. Delays reported.`;
       if (alternativeRoute) {
-        statusMessage += ` Alternative via ${alternativeRoute.summary} arrives at ${alternativeRoute.arrivalTime}.`;
+        statusMessage += ` Alternative via ${alternativeRoute.summary} arrives at ${alternativeRoute.arrivalTime} (leave by ${recommendedLeaveTime}).`;
       }
     } else if (delta > 0) {
       statusMessage = `Delay risk: Current expected arrival ${chosenRoute.arrivalTime} is ${delta} min after your ${commute.schedule.targetArrivalTime} deadline.`;

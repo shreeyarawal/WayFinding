@@ -1,5 +1,5 @@
 import React from 'react';
-import { NYC_TRANSIT_LINES } from '../../server/transit/stations.js';
+import { NYC_TRANSIT_LINES } from '@shared/transitLines.js';
 
 interface SubwayBulletProps {
   line: string;
@@ -13,9 +13,10 @@ export const SubwayBullet: React.FC<SubwayBulletProps> = ({ line, size = 'md', c
     color: '#3B82F6',
     textColor: '#FFFFFF',
   };
+  const label = lineInfo.displaySymbol || line;
 
   const sizeClasses = {
-    sm: 'w-5 h-5 text-xs',
+    sm: 'w-5 h-5 text-[11px]',
     md: 'w-7 h-7 text-sm',
     lg: 'w-9 h-9 text-base font-bold',
   }[size];
@@ -30,7 +31,7 @@ export const SubwayBullet: React.FC<SubwayBulletProps> = ({ line, size = 'md', c
       title={lineInfo.name}
       aria-label={`${line} Train`}
     >
-      {line}
+      {label}
     </span>
   );
 };

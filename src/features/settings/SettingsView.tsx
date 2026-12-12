@@ -1,5 +1,8 @@
 import React, { useState } from 'react';
-import { SavedPlace } from '@shared/types.js';
+import { PlaceSearchResult, SavedPlace } from '@shared/types.js';
+import { getPlaceCategoryMeta, normalizePlaceType, PLACE_CATEGORIES, PlaceCategory } from '@shared/placeCategories.js';
+import { LocationAutocomplete } from '../../components/LocationAutocomplete.js';
+import { PlaceCategoryIcon } from '../../components/PlaceCategoryIcon.js';
 import { 
   Sliders, 
   Shield, 
@@ -43,42 +46,106 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Edit / Add Place Modal state
   const [editingPlace, setEditingPlace] = useState<SavedPlace | null>(null);
   const [isPlaceModalOpen, setIsPlaceModalOpen] = useState(false);
-  const [placeName, setPlaceName] = useState('Home');
+  const [placeName, setPlaceName] = useState('');
   const [placeAddress, setPlaceAddress] = useState('');
-  const [placeType, setPlaceType] = useState<'home' | 'work' | 'custom'>('home');
+  const [placeType, setPlaceType] = useState<PlaceCategory>('other');
+  const [hasChosenPlaceType, setHasChosenPlaceType] = useState(false);
+  const [resolvedCoords, setResolvedCoords] = useState<{ latitude: number; longitude: number } | undefined>();
+  const [resolvedStationId, setResolvedStationId] = useState<string | undefined>();
+  const [resolvedNeighborhood, setResolvedNeighborhood] = useState<string | undefined>();
+  const [resolvedBorough, setResolvedBorough] = useState<string | undefined>();
+  const [placeError, setPlaceError] = useState<string | null>(null);
   const [isSavingPlace, setIsSavingPlace] = useState(false);
 
   const handleOpenEditPlace = (place: SavedPlace) => {
     setEditingPlace(place);
     setPlaceName(place.name);
-    setPlaceAddress(place.address || '');
-    setPlaceType((place.type as any) || 'custom');
+    setPlaceAddress(place.address || place.name);
+    setPlaceType(normalizePlaceType(place.type, place.name));
+    setHasChosenPlaceType(true);
+    setResolvedCoords({ latitude: place.latitude, longitude: place.longitude });
+    setResolvedStationId(place.stationId);
+    setResolvedNeighborhood(place.neighborhood);
+    setResolvedBorough(place.borough);
+    setPlaceError(null);
     setIsPlaceModalOpen(true);
   };
 
   const handleOpenNewPlace = () => {
     setEditingPlace(null);
-    setPlaceName('Gym');
+    setPlaceName('');
     setPlaceAddress('');
-    setPlaceType('custom');
+    setPlaceType('other');
+    setHasChosenPlaceType(false);
+    setResolvedCoords(undefined);
+    setResolvedStationId(undefined);
+    setResolvedNeighborhood(undefined);
+    setResolvedBorough(undefined);
+    setPlaceError(null);
     setIsPlaceModalOpen(true);
+  };
+
+  const handleSelectAutocompletePlace = (selected: PlaceSearchResult) => {
+    const cleanAddress = selected.address ? selected.address.split(' · ~')[0].trim() : selected.name;
+    // Construct full readable address combining venue name if distinct from street address
+    const fullDisplayAddress =
+      cleanAddress.toLowerCase().includes(selected.name.toLowerCase())
+        ? cleanAddress
+        : `${selected.name}, ${cleanAddress}`;
+
+    setPlaceAddress(fullDisplayAddress);
+    setResolvedCoords({ latitude: selected.latitude, longitude: selected.longitude });
+    setResolvedStationId(selected.stationId);
+    setResolvedNeighborhood(selected.neighborhood || selected.borough);
+    setResolvedBorough(selected.borough);
+    setPlaceError(null);
+
+    // Preserve user-defined Place Name (e.g. "College", "Gym", "Mom's House") if already typed;
+    // only pre-fill if currently blank.
+    if (!placeName.trim()) {
+      setPlaceName(selected.name);
+    }
+
+    // Suggest category when adding a new place if user hasn't picked one yet
+    if (!hasChosenPlaceType && selected.suggestedPlaceType) {
+      setPlaceType(selected.suggestedPlaceType);
+    }
   };
 
   const handleSavePlaceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!placeName || !placeAddress || !onSavePlace) return;
+    if (!onSavePlace) return;
+
+    const trimmedName = placeName.trim();
+    const trimmedAddress = placeAddress.trim();
+
+    if (!trimmedName) {
+      setPlaceError('Please enter a place name (e.g. College, Gym, Office, Mom\'s House).');
+      return;
+    }
+
+    if (!trimmedAddress || !resolvedCoords) {
+      setPlaceError('Please select a verified location from the search suggestions before saving.');
+      return;
+    }
 
     setIsSavingPlace(true);
+    setPlaceError(null);
     try {
       await onSavePlace({
         id: editingPlace?.id,
-        name: placeName,
-        address: placeAddress,
+        name: trimmedName,
+        address: trimmedAddress,
+        neighborhood: resolvedNeighborhood,
+        borough: resolvedBorough,
+        stationId: resolvedStationId,
+        latitude: resolvedCoords.latitude,
+        longitude: resolvedCoords.longitude,
         type: placeType,
       });
       setIsPlaceModalOpen(false);
     } catch (err: any) {
-      alert(`Error saving place: ${err.message}`);
+      setPlaceError(err.message || 'Could not save this place.');
     } finally {
       setIsSavingPlace(false);
     }
@@ -128,9 +195,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <MapPin className="w-5 h-5" />
             </span>
             <div>
-              <h2 className="text-base font-bold text-text-primary">Saved Places (Home & Work)</h2>
+              <h2 className="text-base font-bold text-text-primary">Saved Places</h2>
               <p className="text-xs text-text-secondary">
-                Keep your home and work addresses for instant 1-click door-to-door transit planning
+                Save your home, workplaces, colleges, gyms, and frequent destinations for Trip Planner shortcuts and commute alarms
               </p>
             </div>
           </div>
@@ -146,25 +213,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
           {savedPlaces.map((place) => {
-            const isHome = place.type === 'home' || place.name.toLowerCase() === 'home';
-            const isWork = place.type === 'work' || place.name.toLowerCase() === 'work';
+            const catMeta = getPlaceCategoryMeta(place.type, place.name);
+            const isProtectedDefault = place.id === 'place_home_default' || place.id === 'place_work_default';
 
             return (
               <div key={place.id} className="p-4 flex items-center justify-between gap-3 bg-white hover:bg-slate-50/50">
                 <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <div className={`p-2 rounded-full shrink-0 ${isHome ? 'bg-blue-100 text-accent' : isWork ? 'bg-amber-100 text-amber-600' : 'bg-slate-100 text-slate-600'}`}>
-                    {isHome ? <Home className="w-4 h-4" /> : isWork ? <Briefcase className="w-4 h-4" /> : <MapPin className="w-4 h-4" />}
+                  <div className={`p-2 rounded-full shrink-0 ${catMeta.iconBgClass}`}>
+                    <PlaceCategoryIcon type={place.type} placeName={place.name} className="w-4 h-4" />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-bold text-text-primary truncate">{place.name}</span>
-                      <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded uppercase tracking-wider ${isHome ? 'bg-blue-100 text-accent' : isWork ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700'}`}>
-                        {place.type || 'Custom'}
+                      <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded uppercase tracking-wider ${catMeta.badgeClass}`}>
+                        {catMeta.label}
                       </span>
                     </div>
                     <p className="text-xs text-text-secondary truncate mt-0.5">
                       {place.address || 'Address not configured'}
                     </p>
+                    {(place.neighborhood || place.borough) && (
+                      <p className="text-[11px] text-slate-400 truncate">
+                        {place.neighborhood && place.borough && place.neighborhood !== place.borough
+                          ? `${place.neighborhood}, ${place.borough}`
+                          : place.neighborhood || place.borough}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -172,12 +246,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <button
                     onClick={() => handleOpenEditPlace(place)}
                     className="p-1.5 text-slate-500 hover:text-text-primary hover:bg-slate-100 rounded smooth-transition"
-                    title="Edit place address"
+                    title="Edit place"
                     aria-label={`Edit ${place.name}`}
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
-                  {onDeletePlace && !isHome && !isWork && (
+                  {onDeletePlace && !isProtectedDefault && (
                     <button
                       onClick={() => onDeletePlace(place.id)}
                       className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded smooth-transition"
@@ -347,12 +421,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Place Edit / Add Modal */}
       {isPlaceModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm animate-in fade-in">
-          <div className="relative w-full max-w-md bg-surface rounded-card border border-slate-200 shadow-lifted overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/50">
+          <div className="relative w-full max-w-md bg-surface rounded-card border border-slate-200 shadow-lifted">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/50 rounded-t-card">
               <h2 className="text-base font-bold text-text-primary">
                 {editingPlace ? `Edit ${editingPlace.name}` : 'Add Saved Place'}
               </h2>
               <button
+                type="button"
                 onClick={() => setIsPlaceModalOpen(false)}
                 className="p-1.5 text-slate-400 hover:text-slate-600 rounded-full hover:bg-slate-100"
               >
@@ -362,50 +437,84 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <form onSubmit={handleSavePlaceSubmit} className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1.5">
+                <label htmlFor="saved-place-name" className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1.5">
                   Place Name
                 </label>
                 <input
+                  id="saved-place-name"
                   type="text"
                   value={placeName}
                   onChange={(e) => setPlaceName(e.target.value)}
-                  placeholder="e.g. Home, Work, Gym, College"
+                  placeholder="e.g. College, Gym, Office, Mom's House"
                   required
                   className="w-full px-3 py-2 bg-white border border-slate-200 rounded-subtle text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1.5">
-                  Street Address or Landmark
-                </label>
-                <input
-                  type="text"
+                <LocationAutocomplete
+                  id="saved-place-address"
+                  label="Street Address, College, or Landmark"
+                  placeholder="Search e.g. LaGuardia, 350 5th Ave, Times Sq..."
                   value={placeAddress}
-                  onChange={(e) => setPlaceAddress(e.target.value)}
-                  placeholder="e.g. 740 West End Ave, New York, NY 10025"
+                  showQuickShortcuts={true}
+                  includeSavedPlaces={false}
+                  onChange={(text, stId, coords) => {
+                    setPlaceAddress(text);
+                    if (coords) {
+                      setResolvedCoords(coords);
+                      setResolvedStationId(stId);
+                      setPlaceError(null);
+                    } else {
+                      // Invalidate previous coordinates if user edits raw text without selecting suggestion
+                      setResolvedCoords(undefined);
+                      setResolvedStationId(undefined);
+                    }
+                  }}
+                  onSelectPlace={handleSelectAutocompletePlace}
                   required
-                  className="w-full px-3 py-2 bg-white border border-slate-200 rounded-subtle text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent"
                 />
-                <p className="text-[11px] text-text-secondary mt-1">
-                  Full door-to-door transit walking times are calculated from this address.
-                </p>
+
+                {resolvedCoords ? (
+                  <div className="mt-1.5 px-2.5 py-1.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-800 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                    <span className="truncate">
+                      Verified location ({resolvedNeighborhood || resolvedBorough || 'NYC'}) · {resolvedCoords.latitude.toFixed(4)}, {resolvedCoords.longitude.toFixed(4)}
+                    </span>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-text-secondary mt-1">
+                    Type at least 3 characters and pick a verified location from the suggestions.
+                  </p>
+                )}
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1.5">
+                <label htmlFor="saved-place-type" className="block text-xs font-semibold text-text-secondary uppercase tracking-wider mb-1.5">
                   Place Type
                 </label>
                 <select
+                  id="saved-place-type"
                   value={placeType}
-                  onChange={(e) => setPlaceType(e.target.value as any)}
+                  onChange={(e) => {
+                    setPlaceType(e.target.value as PlaceCategory);
+                    setHasChosenPlaceType(true);
+                  }}
                   className="w-full px-3 py-2 bg-white border border-slate-200 rounded-subtle text-sm text-text-primary focus:outline-none focus:ring-2 focus:ring-accent"
                 >
-                  <option value="home">Home (Primary Residence)</option>
-                  <option value="work">Work (Office / Workplace)</option>
-                  <option value="custom">Custom Location (Gym, School, Partner)</option>
+                  {PLACE_CATEGORIES.map(cat => (
+                    <option key={cat.value} value={cat.value}>
+                      {cat.label}
+                    </option>
+                  ))}
                 </select>
               </div>
+
+              {placeError && (
+                <div className="p-2.5 rounded-subtle bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                  {placeError}
+                </div>
+              )}
 
               <div className="pt-4 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
@@ -417,7 +526,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingPlace || !placeName || !placeAddress}
+                  disabled={isSavingPlace || !placeName.trim() || !resolvedCoords}
                   className="px-5 py-2 bg-accent hover:bg-accent-hover active:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold rounded-subtle smooth-transition shadow-sm flex items-center gap-1.5"
                 >
                   <Check className="w-4 h-4" />

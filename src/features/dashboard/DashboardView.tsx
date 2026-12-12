@@ -158,7 +158,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </p>
               )}
             </div>
-            <StatusChip status={evaluation.status} />
+            <StatusChip status={evaluation?.status || 'NO_DATA'} />
           </div>
 
           {/* Primary Action Numbers: LEAVE BY & ETA */}
@@ -201,7 +201,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
 
               {/* Instant Rideshare (Uber / Lyft) Recommendation */}
-              {evaluation.chosenRoute.rideshare && (
+              {evaluation.chosenRoute?.rideshare && (
                 <div className="pt-2 border-t border-red-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-1.5 text-slate-800">
                     <span className="p-1 rounded bg-slate-900 text-amber-300">
@@ -231,9 +231,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-100">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-medium text-text-secondary">Route:</span>
-              <span className="text-xs font-semibold text-text-primary">{evaluation.chosenRoute.summary}</span>
+              <span className="text-xs font-semibold text-text-primary">
+                {evaluation.chosenRoute?.summary || evaluation.statusMessage}
+              </span>
               <div className="flex items-center gap-1">
-                {evaluation.chosenRoute.legs
+                {(evaluation.chosenRoute?.legs || [])
                   .filter(l => l.lineId)
                   .map((leg, idx) => (
                     leg.type === 'BUS' ? (

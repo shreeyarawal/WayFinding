@@ -8,12 +8,13 @@ import {
   NotificationLog, 
   Station,
   SavedPlace,
-  BusLine
+  BusLine,
+  TripPlanDetailedResponse
 } from '@shared/types.js';
 import { api } from './lib/api.js';
 import { Navigation, NavTab } from './components/Navigation.js';
 import { DashboardView } from './features/dashboard/DashboardView.js';
-import { TripPlannerView } from './features/trip-planner/TripPlannerView.js';
+import { TripPlannerView, ReplanParams } from './features/trip-planner/TripPlannerView.js';
 import { LiveTransitView } from './features/live-transit/LiveTransitView.js';
 import { CommutesView } from './features/saved-commutes/CommutesView.js';
 import { SettingsView } from './features/settings/SettingsView.js';
@@ -36,10 +37,9 @@ export function App() {
   const [settings, setSettings] = useState<any>(null);
 
   // Active Trip Planner State (when viewing routes or planning new trip)
-  const [activeTripRoutes, setActiveTripRoutes] = useState<RouteOption[] | null>(null);
-  const [activeTripOrigin, setActiveTripOrigin] = useState('');
-  const [activeTripDestination, setActiveTripDestination] = useState('');
-  const [activeTripTargetTime, setActiveTripTargetTime] = useState<string | undefined>();
+  const [activeTripDetails, setActiveTripDetails] = useState<TripPlanDetailedResponse | null>(null);
+  const [activeTripRequest, setActiveTripRequest] = useState<ReplanParams | null>(null);
+  const [tripError, setTripError] = useState<string | null>(null);
 
   // Notification Modal State
   const [isNotificationModalOpen, setIsNotificationModalOpen] = useState(false);
@@ -93,28 +93,16 @@ export function App() {
     }
   };
 
-  // Plan a trip handler
-  const handlePlanTrip = async (payload: {
-    originName: string;
-    originStationId?: string;
-    originCoordinates?: { latitude: number; longitude: number };
-    destinationName: string;
-    destinationStationId?: string;
-    destinationCoordinates?: { latitude: number; longitude: number };
-    targetArrivalTime: string;
-    mode: 'arrive_by' | 'leave_now';
-    safetyBufferMinutes: number;
-    preferredModes?: ('subway' | 'bus' | 'walk')[];
-  }) => {
+  // Plan a trip handler (supports initial plan + interactive station/mode re-planning)
+  const handlePlanTrip = async (payload: ReplanParams) => {
     setIsLoading(true);
+    setTripError(null);
     try {
-      const routes = await api.planTrip(payload);
-      setActiveTripRoutes(routes);
-      setActiveTripOrigin(payload.originName);
-      setActiveTripDestination(payload.destinationName);
-      setActiveTripTargetTime(payload.targetArrivalTime);
+      const detailed = await api.planTripDetailed(payload);
+      setActiveTripDetails(detailed);
+      setActiveTripRequest(payload);
     } catch (err: any) {
-      alert(`Routing error: ${err.message}`);
+      setTripError(err.message || 'Could not calculate routes for this query.');
     } finally {
       setIsLoading(false);
     }
@@ -122,29 +110,25 @@ export function App() {
 
   // View route details for a commute
   const handleViewCommuteRoute = async (commute: SavedCommute) => {
-    setIsLoading(true);
-    try {
-      const routes = await api.planTrip({
-        originStationId: commute.origin.stationId,
-        originName: commute.origin.name,
-        originCoordinates: commute.origin.latitude && commute.origin.longitude ? { latitude: commute.origin.latitude, longitude: commute.origin.longitude } : undefined,
-        destinationStationId: commute.destination.stationId,
-        destinationName: commute.destination.name,
-        destinationCoordinates: commute.destination.latitude && commute.destination.longitude ? { latitude: commute.destination.latitude, longitude: commute.destination.longitude } : undefined,
-        targetArrivalTime: commute.schedule.targetArrivalTime,
-        safetyBufferMinutes: commute.schedule.safetyBufferMinutes,
-        mode: 'arrive_by',
-        preferredModes: commute.preferredModes,
-      });
-      setActiveTripRoutes(routes);
-      setActiveTripOrigin(commute.origin.name);
-      setActiveTripDestination(commute.destination.name);
-      setActiveTripTargetTime(commute.schedule.targetArrivalTime);
-    } catch (err: any) {
-      alert(`Error loading route: ${err.message}`);
-    } finally {
-      setIsLoading(false);
-    }
+    const req: ReplanParams = {
+      originStationId: commute.origin.stationId,
+      originName: commute.origin.name,
+      originCoordinates:
+        commute.origin.latitude && commute.origin.longitude
+          ? { latitude: commute.origin.latitude, longitude: commute.origin.longitude }
+          : undefined,
+      destinationStationId: commute.destination.stationId,
+      destinationName: commute.destination.name,
+      destinationCoordinates:
+        commute.destination.latitude && commute.destination.longitude
+          ? { latitude: commute.destination.latitude, longitude: commute.destination.longitude }
+          : undefined,
+      targetArrivalTime: commute.schedule.targetArrivalTime,
+      safetyBufferMinutes: commute.schedule.safetyBufferMinutes,
+      mode: 'arrive_by',
+      preferredModes: commute.preferredModes,
+    };
+    await handlePlanTrip(req);
   };
 
   // Commute actions
@@ -167,21 +151,19 @@ export function App() {
     await loadAllData();
   };
 
-  // Place actions (Home, Work, Custom)
+  // Place actions (Home, Work, School, Gym, Airport, Hospital, Shopping, Other)
   const handleSavePlace = async (placePayload: Partial<SavedPlace>) => {
     if (placePayload.id) {
       await api.updateSavedPlace(placePayload.id, placePayload);
     } else {
       await api.createSavedPlace(placePayload);
     }
-    const places = await api.getSavedPlaces();
-    setSavedPlaces(places);
+    await loadAllData();
   };
 
   const handleDeletePlace = async (id: string) => {
     await api.deleteSavedPlace(id);
-    const places = await api.getSavedPlaces();
-    setSavedPlaces(places);
+    await loadAllData();
   };
 
   // Simulation handlers
@@ -212,7 +194,9 @@ export function App() {
       <Navigation
         currentTab={currentTab}
         onTabChange={(tab) => {
-          setActiveTripRoutes(null); // Reset trip planner view when switching tabs
+          setActiveTripDetails(null);
+          setActiveTripRequest(null);
+          setTripError(null);
           setCurrentTab(tab);
         }}
         unreadNotificationsCount={unreadCount}
@@ -221,17 +205,35 @@ export function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-6">
+        {tripError && (
+          <div className="mb-4 p-3 rounded-card bg-red-50 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-2">
+            <span>{tripError}</span>
+            <button
+              type="button"
+              onClick={() => setTripError(null)}
+              className="font-bold text-red-700 hover:underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* If user is viewing Trip Results, show TripPlannerView */}
-        {activeTripRoutes ? (
+        {activeTripDetails && activeTripRequest ? (
           <TripPlannerView
-            routes={activeTripRoutes}
-            originName={activeTripOrigin}
-            destinationName={activeTripDestination}
-            targetArrivalTime={activeTripTargetTime}
-            onBack={() => setActiveTripRoutes(null)}
-            onSaveAsCommute={(route) => {
+            tripDetails={activeTripDetails}
+            savedPlaces={savedPlaces}
+            initialRequest={activeTripRequest}
+            isLoading={isLoading}
+            onReplan={handlePlanTrip}
+            onBack={() => {
+              setActiveTripDetails(null);
+              setActiveTripRequest(null);
+            }}
+            onSaveAsCommute={(_route) => {
               setCurrentTab('commutes');
-              setActiveTripRoutes(null);
+              setActiveTripDetails(null);
+              setActiveTripRequest(null);
             }}
           />
         ) : (

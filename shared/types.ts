@@ -1,3 +1,5 @@
+import type { PlaceCategory } from './placeCategories.js';
+
 /**
  * Domain types for Way Finding — NYC Public Transit Companion
  */
@@ -27,12 +29,14 @@ export interface ScheduleRule {
 
 export interface SavedPlace {
   id: string;
-  name: string; // "Home", "Work", "JFK Airport", "Gym"
+  name: string; // "Home", "Work", "College", "Gym", "Mom's House"
   address?: string;
+  neighborhood?: string;
+  borough?: string;
   stationId?: string;
   latitude: number;
   longitude: number;
-  type?: 'home' | 'work' | 'custom' | 'station' | 'bus_stop';
+  type?: PlaceCategory | 'custom' | 'station' | 'bus_stop';
   icon?: string;
 }
 
@@ -77,16 +81,34 @@ export interface SavedCommute {
   lastEvaluation?: CommuteEvaluation;
 }
 
+export type WalkDataSource =
+  | 'OSM_PEDESTRIAN_LIVE'
+  | 'OSRM_FOOT_LIVE'
+  | 'APPROXIMATE_GRID';
+
+export interface StationEntrance {
+  lat: number;
+  lon: number;
+  type: string; // e.g. 'Stair', 'Elevator', 'Escalator', 'Ramp'
+  entry: boolean;
+  exit: boolean;
+}
+
 export interface Station {
   id: string;             // e.g. "127" (Times Sq - 42 St)
   gtfsStopId: string;     // e.g. "127"
+  complexId?: string;     // MTA station complex ID
   name: string;           // "Times Sq - 42 St"
   lines: string[];        // ["1", "2", "3", "7", "N", "Q", "R", "W", "S", "A", "C", "E"]
+  platformLines?: string[]; // Lines stopping directly at this gtfsStopId platform
   borough: 'Manhattan' | 'Brooklyn' | 'Queens' | 'Bronx' | 'Staten Island';
   latitude: number;
   longitude: number;
   isTransferPoint: boolean;
   accessible: boolean;
+  northLabel?: string;
+  southLabel?: string;
+  entrances?: StationEntrance[];
 }
 
 export interface TransitLine {
@@ -98,6 +120,15 @@ export interface TransitLine {
   status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Suspended';
   statusDescription?: string;
   lastUpdated: string;
+}
+
+export interface WalkInstruction {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  streetName?: string;
+  maneuverType?: string;
+  pathCoordinates?: Array<[number, number]>; // Optional step-level geometry from live pedestrian router
 }
 
 export interface LegStep {
@@ -112,9 +143,21 @@ export interface LegStep {
   departureTime: string; // ISO or local HH:mm
   arrivalTime: string;   // ISO or local HH:mm
   durationMinutes: number;
+  waitMinutes?: number;
+  stationAccessMinutes?: number;
   distanceMeters?: number;
   stopCount?: number;
   stops?: string[]; // intermediate stop names
+  fromCoordinates?: [number, number]; // [lat, lon]
+  toCoordinates?: [number, number];   // [lat, lon]
+  pathCoordinates?: Array<[number, number]>; // [[lat, lon], ...]
+  walkInstructions?: WalkInstruction[];
+  walkSource?: WalkDataSource;
+  walkUnavailableReason?: string;
+  isOutdoorTransfer?: boolean;
+  headsign?: string;
+  entranceLabel?: string;
+  accessible?: boolean;
   disrupted?: boolean;
   disruptionReason?: string;
   source: DataSourceType;
@@ -140,23 +183,89 @@ export interface RideshareComparison {
   drivingDistanceMiles: number;
 }
 
+export type RouteCategory =
+  | 'FASTEST'
+  | 'LEAST_WALKING'
+  | 'FEWEST_TRANSFERS'
+  | 'DISRUPTION_ALTERNATIVE'
+  | 'ACCESSIBLE'
+  | 'BUS_OPTION';
+
 export interface RouteOption {
   id: string;
   summary: string; // "1 Train direct" or "L -> 4/5 with 1 transfer"
+  category?: RouteCategory;
+  categoryLabel?: string;
   legs: LegStep[];
   departureTime: string;      // Recommended leave-by time (HH:mm)
   arrivalTime: string;        // Destination arrival time (HH:mm)
   totalDurationMinutes: number;
   walkingMinutes: number;
+  walkingDistanceMeters?: number;
+  initialWalkMinutes?: number;
+  initialWalkDistanceMeters?: number;
+  stationAccessMinutes?: number;
+  waitingMinutes?: number;
+  transitMinutes?: number;
+  transferMinutes?: number;
+  finalWalkMinutes?: number;
   transferCount: number;
   minutesDifferenceFromDeadline: number; // Negative = early (buffer), positive = late
   isRecommended: boolean;
   recommendationReason: string; // Plain English explanation
   status: CommuteStatus;
+  accessible?: boolean;
+  boardingStationId?: string;
+  boardingStationName?: string;
+  exitStationId?: string;
+  exitStationName?: string;
+  walkSource?: WalkDataSource;
+  scheduleSourceNote?: string;
   dataSource: DataSourceType;
   freshnessTimestamp: string;
   activeAlerts: ServiceAlert[];
   rideshare?: RideshareComparison;
+}
+
+export interface NearbyTransitCandidate {
+  id: string;
+  name: string;
+  mode: 'SUBWAY' | 'BUS';
+  lines: string[];
+  borough: string;
+  latitude: number;
+  longitude: number;
+  entrance?: StationEntrance;
+  walkDistanceMeters: number;
+  walkDurationMinutes: number;
+  walkSource: WalkDataSource;
+  accessible: boolean;
+  recommended?: boolean;
+  estimatedTotalTripMinutes?: number;
+}
+
+export interface TripPlanDetailedResponse {
+  routes: RouteOption[];
+  originResolved: {
+    name: string;
+    address?: string;
+    latitude: number;
+    longitude: number;
+    stationId?: string;
+  };
+  destinationResolved: {
+    name: string;
+    address?: string;
+    latitude: number;
+    longitude: number;
+    stationId?: string;
+  };
+  nearbyOriginStations: NearbyTransitCandidate[];
+  nearbyOriginBusStops: NearbyTransitCandidate[];
+  nearbyDestStations: NearbyTransitCandidate[];
+  nearbyDestBusStops: NearbyTransitCandidate[];
+  routingProvider: string;
+  walkProvider: WalkDataSource;
 }
 
 export interface TripRequest {
@@ -166,6 +275,9 @@ export interface TripRequest {
   destinationStationId?: string;
   destinationCoordinates?: { latitude: number; longitude: number };
   destinationName: string;
+  preferredOriginStationId?: string;
+  preferredDestinationStationId?: string;
+  accessibleOnly?: boolean;
   targetArrivalTime?: string; // HH:mm or ISO
   departureTime?: string;     // HH:mm or ISO
   targetDate?: string;        // YYYY-MM-DD
@@ -178,6 +290,9 @@ export interface PlaceSearchResult {
   id: string;
   name: string;
   address?: string;
+  neighborhood?: string;
+  categoryLabel?: string;
+  suggestedPlaceType?: PlaceCategory;
   type: 'saved_place' | 'address' | 'landmark' | 'station' | 'bus_stop';
   borough: string;
   latitude: number;
@@ -185,6 +300,11 @@ export interface PlaceSearchResult {
   lines?: string[];
   stationId?: string;
   matchScore: number;
+}
+
+export interface PlaceSearchResponse {
+  results: PlaceSearchResult[];
+  providerError?: string;
 }
 
 export interface ServiceAlert {
@@ -222,7 +342,7 @@ export interface CommuteEvaluation {
   deadlineDeltaMinutes: number; // e.g. -12 (12 min early)
   status: CommuteStatus;
   statusMessage: string;
-  chosenRoute: RouteOption;
+  chosenRoute?: RouteOption;
   alternativeRoute?: RouteOption; // Side-by-side alternative if disrupted
   activeAlerts: ServiceAlert[];
   isMaterialChange: boolean; // whether reevaluation caused a notification

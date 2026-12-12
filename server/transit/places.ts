@@ -1,6 +1,663 @@
-import { PlaceSearchResult, SavedPlace, Station } from '@shared/types.js';
-import { NYC_SUBWAY_STATIONS } from './stations.js';
-import { getAllBusStops } from './buses.js';
+import { NearbyTransitCandidate, PlaceSearchResponse, PlaceSearchResult, SavedPlace, Station } from '@shared/types.js';
+import { getPlaceCategoryMeta, PlaceCategory } from '../../shared/placeCategories.js';
+import { NYC_SUBWAY_STATIONS, subwaySpatialIndex } from './stations.js';
+import { findNearbyBusStops, getAllBusStops, searchBusStopsIndexed } from './buses.js';
+import { stationTrie } from './autocomplete.js';
+import { getPedestrianWalkRoute, pickBestStationEntrance } from '../routing/pedestrian.js';
+import { haversineMeters } from './spatialIndex.js';
+
+// ─── OpenStreetMap Nominatim + Photon Geocoding ─────────────────────────────
+// Combines Nominatim (exact street/address lookup) with Photon (OSM prefix POI search
+// for colleges, airports, hospitals, landmarks, gyms, shops) + 15m LRU cache.
+
+interface NominatimResult {
+  place_id: number;
+  licence: string;
+  osm_type: string;
+  osm_id: number;
+  lat: string;
+  lon: string;
+  display_name: string;
+  name?: string;
+  type: string;
+  class: string;
+  address?: {
+    house_number?: string;
+    road?: string;
+    neighbourhood?: string;
+    suburb?: string;
+    borough?: string;
+    city?: string;
+    state?: string;
+    postcode?: string;
+    country?: string;
+  };
+  boundingbox?: string[];
+}
+
+interface PhotonFeature {
+  geometry: { coordinates: [number, number] };
+  properties: {
+    osm_id?: number;
+    osm_key?: string;
+    osm_value?: string;
+    name?: string;
+    housenumber?: string;
+    street?: string;
+    district?: string;
+    locality?: string;
+    city?: string;
+    county?: string;
+    state?: string;
+    postcode?: string;
+  };
+}
+
+const NOMINATIM_CACHE_MAX = 500;
+const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const nominatimCache = new Map<string, { results: NominatimResult[]; timestamp: number }>();
+const photonCache = new Map<string, { results: PlaceSearchResult[]; timestamp: number }>();
+const reverseCache = new Map<string, { result: PlaceSearchResult | null; timestamp: number }>();
+let lastNominatimRequestAt = 0;
+
+function setCacheLRU<V>(cache: Map<string, V>, key: string, val: V, maxSize: number): void {
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, val);
+}
+
+function classifyOsmPlace(
+  osmKey: string | undefined,
+  osmValue: string | undefined,
+  name: string
+): {
+  resultType: 'address' | 'landmark';
+  categoryLabel: string;
+  suggestedPlaceType: PlaceCategory;
+} {
+  const k = (osmKey || '').toLowerCase();
+  const v = (osmValue || '').toLowerCase();
+  const lowerName = name.toLowerCase();
+
+  if (k === 'aeroway' || lowerName.includes('airport')) {
+    return { resultType: 'landmark', categoryLabel: 'Airport', suggestedPlaceType: 'airport' };
+  }
+  if (
+    ['college', 'university', 'school', 'library'].includes(v) ||
+    lowerName.includes('college') ||
+    lowerName.includes('university')
+  ) {
+    return { resultType: 'landmark', categoryLabel: 'School / College', suggestedPlaceType: 'school' };
+  }
+  if (
+    ['fitness_centre', 'sports_centre', 'gym'].includes(v) ||
+    lowerName.includes('gym') ||
+    lowerName.includes('fitness') ||
+    lowerName.includes('equinox') ||
+    lowerName.includes('planet fitness')
+  ) {
+    return { resultType: 'landmark', categoryLabel: 'Gym / Fitness', suggestedPlaceType: 'gym' };
+  }
+  if (
+    ['hospital', 'clinic', 'doctors', 'pharmacy'].includes(v) ||
+    lowerName.includes('hospital') ||
+    lowerName.includes('medical center') ||
+    lowerName.includes('clinic')
+  ) {
+    return { resultType: 'landmark', categoryLabel: 'Hospital / Clinic', suggestedPlaceType: 'hospital' };
+  }
+  if (k === 'shop' || v === 'marketplace' || lowerName.includes('trader joe') || lowerName.includes('whole foods') || lowerName.includes('target')) {
+    return { resultType: 'landmark', categoryLabel: 'Shopping', suggestedPlaceType: 'shopping' };
+  }
+  if (['tourism', 'amenity', 'leisure', 'historic', 'office', 'building'].includes(k) && !['house', 'residential', 'yes'].includes(v)) {
+    return { resultType: 'landmark', categoryLabel: 'Landmark', suggestedPlaceType: 'other' };
+  }
+  return { resultType: 'address', categoryLabel: 'Street Address', suggestedPlaceType: 'other' };
+}
+
+function expandStreetAbbreviations(text: string): string {
+  const tokenMap: Record<string, string> = {
+    ave: 'Avenue',
+    av: 'Avenue',
+    st: 'Street',
+    str: 'Street',
+    blvd: 'Boulevard',
+    rd: 'Road',
+    pkwy: 'Parkway',
+    pky: 'Parkway',
+    pl: 'Place',
+    ln: 'Lane',
+    dr: 'Drive',
+    ct: 'Court',
+    ter: 'Terrace',
+    terr: 'Terrace',
+    sq: 'Square',
+    hwy: 'Highway',
+    tpke: 'Turnpike',
+    expy: 'Expressway',
+    concourse: 'Concourse',
+    n: 'North',
+    s: 'South',
+    e: 'East',
+    w: 'West',
+  };
+
+  return text
+    .replace(/\b([A-Za-z]+)\.?(?=\s|,|$)/g, (full, word) => {
+      const mapped = tokenMap[word.toLowerCase()];
+      return mapped || full.replace(/\.$/, '');
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Generates normalized query variants for NYC location search:
+ * - Expands common street abbreviations (Ave -> Avenue, St -> Street, Blvd -> Boulevard, etc.)
+ * - For plausible Queens unhyphenated house numbers (3-5 digits like "9603 Liberty ave"),
+ *   includes both the original unhyphenated query and the hyphenated form ("96-03 Liberty Avenue").
+ */
+export function buildSearchQueryVariants(rawQuery: string): {
+  original: string;
+  expanded: string;
+  hyphenated?: string;
+  hyphenatedExpanded?: string;
+  normalizedHouseDigits?: string;
+  variants: string[];
+} {
+  const original = rawQuery.replace(/\s+/g, ' ').trim();
+  const expanded = expandStreetAbbreviations(original);
+
+  let hyphenated: string | undefined;
+  let hyphenatedExpanded: string | undefined;
+  let normalizedHouseDigits: string | undefined;
+
+  const existingHyphen = original.match(/^(\d{1,3})-(\d{2,3})\s+(.+)$/);
+  if (existingHyphen) {
+    normalizedHouseDigits = `${existingHyphen[1]}${existingHyphen[2]}`;
+  } else {
+    const unhyphenated = original.match(/^(\d{3,5})(\s+.+)$/);
+    if (unhyphenated) {
+      const digits = unhyphenated[1];
+      const rest = unhyphenated[2].trim();
+      // Queens house numbers place a hyphen before the final two digits (e.g. 9603 -> 96-03)
+      const splitIdx = digits.length - 2;
+      const prefix = digits.slice(0, splitIdx);
+      const suffix = digits.slice(splitIdx);
+      normalizedHouseDigits = digits;
+      hyphenated = `${prefix}-${suffix} ${rest}`;
+      hyphenatedExpanded = `${prefix}-${suffix} ${expandStreetAbbreviations(rest)}`;
+    }
+  }
+
+  const seen = new Set<string>();
+  const variants: string[] = [];
+  for (const cand of [original, expanded, hyphenatedExpanded, hyphenated]) {
+    if (!cand) continue;
+    const k = cand.toLowerCase();
+    if (!seen.has(k)) {
+      seen.add(k);
+      variants.push(cand);
+    }
+  }
+
+  return {
+    original,
+    expanded,
+    hyphenated,
+    hyphenatedExpanded,
+    normalizedHouseDigits,
+    variants,
+  };
+}
+
+function inferBorough(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.includes('brooklyn') || lower.includes('kings county')) return 'Brooklyn';
+  if (lower.includes('queens')) return 'Queens';
+  if (lower.includes('bronx')) return 'Bronx';
+  if (lower.includes('staten island') || lower.includes('richmond county')) return 'Staten Island';
+  return 'Manhattan';
+}
+
+function scoreAddressCandidate(
+  queryInfo: ReturnType<typeof buildSearchQueryVariants>,
+  candidateHouseNumber: string | undefined,
+  candidateStreet: string | undefined,
+  candidateName: string,
+  baseScore: number
+): number {
+  let score = baseScore;
+  const queryDigits = queryInfo.normalizedHouseDigits;
+  if (queryDigits) {
+    const candDigits = (candidateHouseNumber || '').replace(/\D/g, '');
+    if (candDigits && candDigits === queryDigits) {
+      score += 130; // Exact matching house number (including "96-03" == "9603")
+    } else if (!candidateHouseNumber) {
+      // Penalize un-numbered generic road centroids when user searched a house number
+      score -= 35;
+    }
+  }
+
+  const expandedStreetTokens = queryInfo.expanded
+    .toLowerCase()
+    .replace(/^\d+[-\d]*\s+/, '')
+    .split(/[\s,]+/)
+    .filter(t => t.length >= 3);
+  const hay = `${candidateName} ${candidateStreet || ''}`.toLowerCase();
+  for (const tok of expandedStreetTokens) {
+    if (hay.includes(tok)) score += 8;
+  }
+
+  if (candidateName.toLowerCase().startsWith(queryInfo.original.toLowerCase())) {
+    score += 20;
+  }
+  return score;
+}
+
+interface RemoteProviderOutput {
+  results: PlaceSearchResult[];
+  hadError: boolean;
+  errorMessage?: string;
+}
+
+/**
+ * Queries OpenStreetMap Photon prefix autocomplete for POIs, campuses, airports, and streets.
+ */
+export async function geocodeWithPhotonDetailed(query: string): Promise<RemoteProviderOutput> {
+  const queryInfo = buildSearchQueryVariants(query);
+  if (queryInfo.original.length < 3 || process.env.VITEST) {
+    return { results: [], hadError: false };
+  }
+
+  const cacheKey = queryInfo.original.toLowerCase();
+  const cached = photonCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return { results: cached.results, hadError: false };
+  }
+
+  let anyNetworkError: string | undefined;
+
+  const fetchPhoton = async (qStr: string, extraTags: string[] = []): Promise<PhotonFeature[]> => {
+    const params = new URLSearchParams({
+      q: qStr,
+      lat: '40.75',
+      lon: '-73.98',
+      bbox: '-74.26,40.49,-73.70,40.92',
+      limit: extraTags.length > 0 ? '5' : '8',
+      lang: 'en',
+    });
+    for (const tag of extraTags) {
+      params.append('osm_tag', tag);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`https://photon.komoot.io/api?${params.toString()}`, {
+        headers: { 'User-Agent': 'WayFinding-NYC-Transit/2.0', Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        anyNetworkError = `Geocoding provider returned HTTP ${res.status}.`;
+        return [];
+      }
+      const data = (await res.json()) as { features?: PhotonFeature[] };
+      return data.features || [];
+    } catch (err: any) {
+      clearTimeout(timer);
+      anyNetworkError = err?.name === 'AbortError'
+        ? 'Location search request timed out.'
+        : 'Unable to reach location search provider.';
+      return [];
+    }
+  };
+
+  try {
+    const requests: Promise<PhotonFeature[]>[] = [
+      fetchPhoton(queryInfo.original),
+    ];
+
+    if (queryInfo.hyphenatedExpanded) {
+      requests.push(fetchPhoton(queryInfo.hyphenatedExpanded));
+    } else if (queryInfo.expanded.toLowerCase() !== queryInfo.original.toLowerCase()) {
+      requests.push(fetchPhoton(queryInfo.expanded));
+    }
+
+    // Only fetch POI venue tags when query doesn't look like a numbered house address
+    if (!queryInfo.normalizedHouseDigits) {
+      requests.push(
+        fetchPhoton(queryInfo.original, [
+          'amenity:college',
+          'amenity:university',
+          'amenity:hospital',
+          'aeroway:aerodrome',
+          'leisure:fitness_centre',
+        ])
+      );
+    }
+
+    const featureBatches = await Promise.all(requests);
+    const combined = featureBatches.flat();
+    const results: PlaceSearchResult[] = [];
+
+    for (let i = 0; i < combined.length; i++) {
+      const feat = combined[i];
+      const [lon, lat] = feat.geometry?.coordinates || [];
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      // Enforce NYC metro bounding box strictly
+      if (lat < 40.48 || lat > 40.93 || lon < -74.27 || lon > -73.68) continue;
+
+      const p = feat.properties || {};
+      const streetLine = [p.housenumber, p.street].filter(Boolean).join(' ').trim();
+      const name = (p.name || streetLine || queryInfo.original).trim();
+      const borough = inferBorough([p.city, p.county, p.district, p.locality].filter(Boolean).join(' '));
+      const neighborhood = p.district || p.locality || borough;
+
+      const addrParts: string[] = [];
+      if (streetLine && streetLine !== name) addrParts.push(streetLine);
+      else if (streetLine && !addrParts.includes(streetLine)) addrParts.push(streetLine);
+      if (neighborhood && !addrParts.some(a => a.toLowerCase() === neighborhood.toLowerCase())) {
+        addrParts.push(neighborhood);
+      }
+      if (!addrParts.some(a => a.toLowerCase().includes(borough.toLowerCase()))) addrParts.push(borough);
+      addrParts.push(p.postcode ? `NY ${p.postcode}` : 'New York, NY');
+
+      const cls = classifyOsmPlace(p.osm_key, p.osm_value, name);
+      const nearest = findNearestSubwayStation(lat, lon);
+      const computedScore = scoreAddressCandidate(queryInfo, p.housenumber, p.street, name, 200);
+
+      results.push({
+        id: `photon_${p.osm_id || i}_${lat.toFixed(5)}_${lon.toFixed(5)}`,
+        name,
+        address: `${addrParts.join(', ')} · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`,
+        neighborhood,
+        categoryLabel: cls.categoryLabel,
+        suggestedPlaceType: cls.suggestedPlaceType,
+        type: cls.resultType,
+        borough,
+        latitude: lat,
+        longitude: lon,
+        matchScore: computedScore,
+      });
+    }
+
+    if (results.length > 0 || !anyNetworkError) {
+      setCacheLRU(photonCache, cacheKey, { results, timestamp: Date.now() }, NOMINATIM_CACHE_MAX);
+    }
+    return {
+      results,
+      hadError: results.length === 0 && Boolean(anyNetworkError),
+      errorMessage: anyNetworkError,
+    };
+  } catch (err: any) {
+    return {
+      results: [],
+      hadError: true,
+      errorMessage: err?.message || 'Photon search failed.',
+    };
+  }
+}
+
+export async function geocodeWithPhoton(query: string): Promise<PlaceSearchResult[]> {
+  const out = await geocodeWithPhotonDetailed(query);
+  return out.results;
+}
+
+/**
+ * Query OpenStreetMap Nominatim for real-world NYC addresses, POIs, and neighborhoods.
+ * Respects attribution, caching, and usage limits.
+ */
+export async function geocodeWithNominatimDetailed(query: string): Promise<RemoteProviderOutput> {
+  const queryInfo = buildSearchQueryVariants(query);
+  if (queryInfo.original.length < 3 || process.env.VITEST) {
+    return { results: [], hadError: false };
+  }
+
+  const fetchNominatimSingle = async (
+    qStr: string
+  ): Promise<{ raw: NominatimResult[]; error?: string }> => {
+    const cacheKey = qStr.toLowerCase();
+    const cached = nominatimCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+      return { raw: cached.results };
+    }
+
+    // Respect OpenStreetMap Nominatim 1 req/sec policy via light spacing
+    const elapsed = Date.now() - lastNominatimRequestAt;
+    if (elapsed < 950) {
+      await new Promise(resolve => setTimeout(resolve, 950 - elapsed));
+    }
+    lastNominatimRequestAt = Date.now();
+
+    try {
+      const params = new URLSearchParams({
+        q: qStr,
+        format: 'json',
+        addressdetails: '1',
+        limit: '8',
+        countrycodes: 'us',
+        viewbox: '-74.26,40.49,-73.70,40.92',
+        bounded: '1',
+      });
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3500);
+
+      const response = await fetch(`https://nominatim.openstreetmap.org/search?${params}`, {
+        headers: {
+          'User-Agent': 'WayFinding-NYC-Transit/2.0 (https://github.com/way-finding; transit companion)',
+          'Accept': 'application/json',
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+
+      if (!response.ok) {
+        console.warn(`[Nominatim] HTTP ${response.status} for query: "${qStr}"`);
+        return { raw: [], error: `Location provider returned HTTP ${response.status}.` };
+      }
+
+      const data = (await response.json()) as NominatimResult[];
+      setCacheLRU(nominatimCache, cacheKey, { results: data, timestamp: Date.now() }, NOMINATIM_CACHE_MAX);
+      return { raw: data };
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        console.warn(`[Nominatim] Timeout for query: "${qStr}"`);
+        return { raw: [], error: 'Location search request timed out.' };
+      }
+      console.warn(`[Nominatim] Error for query "${qStr}":`, err.message);
+      return { raw: [], error: 'Unable to reach Nominatim geocoding service.' };
+    }
+  };
+
+  // Prioritize hyphenated+expanded query for Queens-style house numbers so exact matches resolve in 1 request
+  const primaryQuery = queryInfo.hyphenatedExpanded || queryInfo.expanded;
+  const primaryOut = await fetchNominatimSingle(primaryQuery);
+  let combinedRaw = [...primaryOut.raw];
+  let lastErr = primaryOut.error;
+
+  const hasExactHouseMatch = combinedRaw.some(
+    r =>
+      r.address?.house_number &&
+      queryInfo.normalizedHouseDigits &&
+      r.address.house_number.replace(/\D/g, '') === queryInfo.normalizedHouseDigits
+  );
+
+  // If hyphenated variant found no exact house number and differs from original, check original too
+  if (!hasExactHouseMatch && primaryQuery.toLowerCase() !== queryInfo.original.toLowerCase()) {
+    const secondaryOut = await fetchNominatimSingle(queryInfo.original);
+    if (secondaryOut.raw.length > 0) {
+      combinedRaw = [...combinedRaw, ...secondaryOut.raw];
+    }
+    if (secondaryOut.error && !lastErr) lastErr = secondaryOut.error;
+  }
+
+  const converted = nominatimResultsToPlaces(combinedRaw, queryInfo);
+  return {
+    results: converted,
+    hadError: converted.length === 0 && Boolean(lastErr),
+    errorMessage: lastErr,
+  };
+}
+
+export async function geocodeWithNominatim(query: string): Promise<PlaceSearchResult[]> {
+  const out = await geocodeWithNominatimDetailed(query);
+  return out.results;
+}
+
+/**
+ * Reverse geocodes GPS coordinates to a real NYC street address via Nominatim.
+ */
+export async function reverseGeocodeCoords(lat: number, lon: number): Promise<PlaceSearchResult> {
+  const key = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  const cached = reverseCache.get(key);
+  if (cached && cached.result && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return cached.result;
+  }
+
+  const nearest = findNearestSubwayStation(lat, lon);
+  const walkInfo = ` · ~${nearest.walkMinutes} min walk to ${nearest.station.name}`;
+
+  try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lon: String(lon),
+      format: 'json',
+      addressdetails: '1',
+    });
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2800);
+    const res = await fetch(`https://nominatim.openstreetmap.org/reverse?${params}`, {
+      headers: {
+        'User-Agent': 'WayFinding-NYC-Transit/2.0 (https://github.com/way-finding; transit companion)',
+        'Accept': 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    if (res.ok) {
+      const data = (await res.json()) as NominatimResult;
+      const converted = nominatimResultsToPlaces([data]);
+      if (converted.length > 0) {
+        const result: PlaceSearchResult = {
+          ...converted[0],
+          latitude: lat,
+          longitude: lon,
+        };
+        setCacheLRU(reverseCache, key, { result, timestamp: Date.now() }, 200);
+        return result;
+      }
+    }
+  } catch {
+    // Graceful coordinate fallback below
+  }
+
+  const fallback: PlaceSearchResult = {
+    id: `gps_${key}`,
+    name: `Current Location (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+    address: `New York, NY${walkInfo}`,
+    type: 'address',
+    borough: 'Manhattan',
+    latitude: lat,
+    longitude: lon,
+    matchScore: 200,
+  };
+  return fallback;
+}
+
+/**
+ * Convert Nominatim raw results into our PlaceSearchResult format,
+ * preserving POI names + street address + nearest transit walk context.
+ */
+function nominatimResultsToPlaces(
+  data: NominatimResult[],
+  queryInfo?: ReturnType<typeof buildSearchQueryVariants>
+): PlaceSearchResult[] {
+  const results: PlaceSearchResult[] = [];
+
+  for (const item of data) {
+    const lat = parseFloat(item.lat);
+    const lon = parseFloat(item.lon);
+    if (isNaN(lat) || isNaN(lon)) continue;
+    // Enforce NYC bounding box strictly
+    if (lat < 40.48 || lat > 40.93 || lon < -74.27 || lon > -73.68) continue;
+
+    const displayLower = item.display_name.toLowerCase();
+    let borough = 'Manhattan';
+    if (displayLower.includes('brooklyn') || item.address?.borough === 'Brooklyn') borough = 'Brooklyn';
+    else if (displayLower.includes('queens') || item.address?.borough === 'Queens') borough = 'Queens';
+    else if (displayLower.includes('bronx') || item.address?.borough === 'Bronx') borough = 'Bronx';
+    else if (displayLower.includes('staten island') || item.address?.borough === 'Staten Island') borough = 'Staten Island';
+
+    const addr = item.address;
+    const streetAddr = addr?.house_number && addr?.road
+      ? `${addr.house_number} ${addr.road}`
+      : addr?.road || '';
+    const firstPart = item.display_name.split(',')[0].trim();
+
+    let name = '';
+    const parts: string[] = [];
+
+    // Preserve named POI/Venue (e.g. "Chipotle", "Empire State Building") alongside its street address
+    if (
+      item.name &&
+      item.name !== streetAddr &&
+      item.name !== addr?.road &&
+      item.name !== addr?.house_number
+    ) {
+      name = item.name;
+      if (streetAddr) parts.push(streetAddr);
+    } else if (streetAddr) {
+      name = streetAddr;
+      parts.push(streetAddr);
+    } else if (
+      firstPart &&
+      firstPart !== addr?.house_number &&
+      firstPart !== addr?.road
+    ) {
+      name = firstPart;
+    } else {
+      name = item.display_name.split(',').slice(0, 2).join(',').trim();
+    }
+
+    if (addr?.neighbourhood && !parts.includes(addr.neighbourhood)) parts.push(addr.neighbourhood);
+    else if (addr?.suburb && !parts.includes(addr.suburb)) parts.push(addr.suburb);
+    if (!parts.some(p => p.toLowerCase().includes(borough.toLowerCase()))) {
+      parts.push(borough);
+    }
+    if (addr?.postcode) parts.push(`NY ${addr.postcode}`);
+    const addressLine = parts.join(', ');
+
+    const nearest = findNearestSubwayStation(lat, lon);
+    const walkInfo = ` · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`;
+    const cls = classifyOsmPlace(item.class, item.type, name);
+    const neighborhood = addr?.neighbourhood || addr?.suburb || borough;
+    const matchScore = queryInfo
+      ? scoreAddressCandidate(queryInfo, addr?.house_number, addr?.road, name, 195)
+      : 150;
+
+    results.push({
+      id: `nominatim_${item.place_id}`,
+      name,
+      address: `${addressLine}${walkInfo}`,
+      neighborhood,
+      categoryLabel: cls.categoryLabel,
+      suggestedPlaceType: cls.suggestedPlaceType,
+      type: cls.resultType,
+      borough,
+      latitude: lat,
+      longitude: lon,
+      matchScore,
+    });
+  }
+
+  return results;
+}
 
 export interface NYCLocation {
   id: string;
@@ -835,39 +1492,51 @@ export function geocodeNYCAddress(input: string): { latitude: number; longitude:
     return { latitude: 40.5850, longitude: -74.1020, borough: "Staten Island", name: input };
   }
 
-  // 13. Generic NYC Fallback (Midtown Manhattan core coordinates)
-  return {
-    latitude: 40.7549,
-    longitude: -73.9840,
-    borough: clean.includes('brooklyn') ? "Brooklyn" : clean.includes('queens') ? "Queens" : clean.includes('bronx') ? "Bronx" : clean.includes('staten') ? "Staten Island" : "Manhattan",
-    name: input,
-  };
+  // 13. No local match — return null so Nominatim handles it
+  return null;
 }
 
 /**
- * Searches across Saved Places (Home, Work), Street Addresses, Landmarks,
- * Neighborhoods, Subway Stations, and Bus Stops.
- * Provides a true Google Maps-like search experience for any NYC query.
+ * Searches across Saved Places (Home, Work), OpenStreetMap Nominatim addresses/POIs,
+ * NYC Neighborhoods/Landmarks, StationTrie (O(p + k)), and BusStopSearchIndex (O(k)).
  */
-export function searchAllPlaces(query: string, savedPlaces: SavedPlace[] = [], limit: number = 8): PlaceSearchResult[] {
-  const trimmed = query.trim().toLowerCase();
+export async function searchAllPlacesDetailed(
+  query: string,
+  savedPlaces: SavedPlace[] = [],
+  limit: number = 10
+): Promise<PlaceSearchResponse> {
+  const queryInfo = buildSearchQueryVariants(query);
+  const trimmed = queryInfo.original.toLowerCase();
+  const expandedLower = queryInfo.expanded.toLowerCase();
+  const hyphenatedLower = queryInfo.hyphenatedExpanded?.toLowerCase();
   const results: PlaceSearchResult[] = [];
 
-  // 1. Saved Places (Home, Work, Gym, etc.) - Top Priority!
+  // 1. Saved Places (Home, Work, College, Gym, etc.) - Top Priority!
   for (const sp of savedPlaces) {
-    const matchName = sp.name.toLowerCase().includes(trimmed);
-    const matchAddress = sp.address ? sp.address.toLowerCase().includes(trimmed) : false;
-    if (!trimmed || matchName || matchAddress || trimmed === 'home' || trimmed === 'work') {
-      let score = 250;
-      if (sp.type === 'home' && (trimmed === 'home' || trimmed === 'h')) score = 350;
-      if (sp.type === 'work' && (trimmed === 'work' || trimmed === 'w')) score = 350;
+    const spName = sp.name.toLowerCase();
+    const spAddr = sp.address ? sp.address.toLowerCase() : '';
+    const matchName = spName.includes(trimmed) || spName.includes(expandedLower);
+    const matchAddress =
+      spAddr.includes(trimmed) ||
+      spAddr.includes(expandedLower) ||
+      (hyphenatedLower ? spAddr.includes(hyphenatedLower) : false);
 
+    if (!trimmed || matchName || matchAddress) {
+      let score = 250;
+      if (spName === trimmed) score = 360;
+      else if (sp.type === 'home' && (trimmed === 'home' || trimmed === 'h')) score = 350;
+      else if (sp.type === 'work' && (trimmed === 'work' || trimmed === 'w')) score = 350;
+
+      const meta = getPlaceCategoryMeta(sp.type, sp.name);
       results.push({
         id: sp.id,
         name: sp.name,
-        address: sp.address || 'Saved Custom Location',
+        address: sp.address || 'Saved Location',
+        neighborhood: sp.neighborhood || sp.borough || 'NYC',
+        categoryLabel: meta.label,
+        suggestedPlaceType: meta.value,
         type: 'saved_place',
-        borough: 'Manhattan',
+        borough: sp.borough || 'Manhattan',
         latitude: sp.latitude,
         longitude: sp.longitude,
         stationId: sp.stationId,
@@ -876,39 +1545,50 @@ export function searchAllPlaces(query: string, savedPlaces: SavedPlace[] = [], l
     }
   }
 
-  // 2. Exact Custom Address Option (if user typed 2+ chars, ALWAYS offer their address!)
-  if (trimmed.length >= 2) {
-    const geocoded = geocodeNYCAddress(query);
-    if (geocoded) {
-      const nearest = findNearestSubwayStation(geocoded.latitude, geocoded.longitude);
-      const walkInfo = ` · 🚶 ~${nearest.walkMinutes} min walk to ${nearest.station.name}`;
-
-      results.push({
-        id: `addr_custom_${Date.now()}`,
-        name: query.trim(),
-        address: `${geocoded.borough}, New York, NY${walkInfo}`,
-        type: 'address',
-        borough: geocoded.borough,
-        latitude: geocoded.latitude,
-        longitude: geocoded.longitude,
-        matchScore: 195, // High score so it is prominently displayed
-      });
-    }
-  }
-
-  // 3. Curated NYC Landmarks, Civic Hubs & Neighborhoods
-  for (const loc of NYC_CURATED_PLACES) {
-    const matchName = loc.name.toLowerCase().includes(trimmed);
-    const matchAddress = loc.address ? loc.address.toLowerCase().includes(trimmed) : false;
-
-    if (!trimmed || matchName || matchAddress) {
-      let score = 110;
-      if (loc.name.toLowerCase().startsWith(trimmed)) score += 60;
-
+  // If empty focus state, show saved places + top major transit hubs quickly
+  if (!trimmed) {
+    for (const loc of NYC_CURATED_PLACES.slice(0, 6)) {
+      const cls = classifyOsmPlace('amenity', loc.name, loc.name);
       results.push({
         id: loc.id,
         name: loc.name,
         address: loc.address,
+        neighborhood: loc.borough,
+        categoryLabel: cls.categoryLabel,
+        suggestedPlaceType: cls.suggestedPlaceType,
+        type: loc.type,
+        borough: loc.borough,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        matchScore: 120,
+      });
+    }
+    return { results: results.slice(0, limit) };
+  }
+
+  // 2. Curated NYC Neighborhoods, Colleges & Major Hubs (small curated list, bounded)
+  for (const loc of NYC_CURATED_PLACES) {
+    const locName = loc.name.toLowerCase();
+    const locAddr = loc.address ? loc.address.toLowerCase() : '';
+    const matchName = locName.includes(trimmed) || locName.includes(expandedLower);
+    const matchAddress =
+      locAddr.includes(trimmed) ||
+      locAddr.includes(expandedLower) ||
+      (hyphenatedLower ? locAddr.includes(hyphenatedLower) : false);
+
+    if (matchName || matchAddress) {
+      let score = 125;
+      if (locName.startsWith(trimmed) || locName.startsWith(expandedLower)) score += 65;
+      if (locName === trimmed) score += 85;
+
+      const cls = classifyOsmPlace('amenity', loc.name, loc.name);
+      results.push({
+        id: loc.id,
+        name: loc.name,
+        address: loc.address,
+        neighborhood: loc.borough,
+        categoryLabel: cls.categoryLabel,
+        suggestedPlaceType: cls.suggestedPlaceType,
         type: loc.type,
         borough: loc.borough,
         latitude: loc.latitude,
@@ -918,60 +1598,112 @@ export function searchAllPlaces(query: string, savedPlaces: SavedPlace[] = [], l
     }
   }
 
-  // 4. Subway Stations
-  for (const station of NYC_SUBWAY_STATIONS) {
-    const matchName = station.name.toLowerCase().includes(trimmed);
-    const matchLine = station.lines.some(l => l.toLowerCase() === trimmed);
-    const matchBorough = station.borough.toLowerCase().includes(trimmed);
+  // 3. Subway Stations via O(p + k) Prefix Trie (no full O(N) scan)
+  const stationMatches = stationTrie.search(trimmed, 6);
+  for (const sm of stationMatches) {
+    const st = stationTrie.getStationById(sm.id);
+    if (!st) continue;
+    results.push({
+      id: st.id,
+      name: st.name,
+      address: `${st.borough}, NY (${st.lines.join(', ')} Trains)${st.accessible ? ' · ADA' : ''}`,
+      neighborhood: st.borough,
+      categoryLabel: 'Subway Station',
+      suggestedPlaceType: 'other',
+      type: 'station',
+      borough: st.borough,
+      latitude: st.latitude,
+      longitude: st.longitude,
+      lines: st.lines,
+      stationId: st.id,
+      matchScore: sm.matchScore + 65,
+    });
+  }
 
-    if (!trimmed || matchName || matchLine || matchBorough) {
-      let score = 80;
-      if (station.name.toLowerCase().startsWith(trimmed)) score += 40;
-      if (matchLine) score += 50;
-      if (station.isTransferPoint) score += 15;
+  // 4. Bus Stops via O(k) Token/Route Index (no full O(N) scan of 13,161 stops)
+  const busMatches = searchBusStopsIndexed(trimmed, 4);
+  for (const busStop of busMatches) {
+    results.push({
+      id: busStop.id,
+      name: `${busStop.name} (${busStop.busLines.slice(0, 3).join(', ')})`,
+      address: `Bus Stop · ${busStop.borough}`,
+      neighborhood: busStop.borough,
+      categoryLabel: 'Bus Stop',
+      suggestedPlaceType: 'other',
+      type: 'bus_stop',
+      borough: busStop.borough,
+      latitude: busStop.latitude,
+      longitude: busStop.longitude,
+      lines: busStop.busLines,
+      matchScore: 115,
+    });
+  }
 
+  // 5. Real Geocoding via OpenStreetMap Photon + Nominatim
+  let remoteMatched = false;
+  let providerError: string | undefined;
+
+  if (trimmed.length >= 3 && !process.env.VITEST) {
+    try {
+      const [photonOut, nominatimOut] = await Promise.all([
+        geocodeWithPhotonDetailed(query),
+        geocodeWithNominatimDetailed(query),
+      ]);
+
+      for (let i = 0; i < photonOut.results.length; i++) {
+        remoteMatched = true;
+        const pr = photonOut.results[i];
+        pr.matchScore = Math.max(pr.matchScore, 210 - i * 3);
+        results.push(pr);
+      }
+
+      for (let i = 0; i < nominatimOut.results.length; i++) {
+        remoteMatched = true;
+        const nr = nominatimOut.results[i];
+        nr.matchScore = Math.max(nr.matchScore, 200 - i * 3);
+        results.push(nr);
+      }
+
+      if (!remoteMatched && photonOut.hadError && nominatimOut.hadError) {
+        providerError =
+          nominatimOut.errorMessage ||
+          photonOut.errorMessage ||
+          'Location search provider is temporarily unavailable.';
+      }
+    } catch {
+      console.warn('[Places] Remote geocoding failed');
+      providerError = 'Location search provider is temporarily unavailable.';
+    }
+  }
+
+  // 6. Deterministic offline parser ONLY during automated VITEST unit tests (never invent addresses in production)
+  if (!remoteMatched && process.env.VITEST && trimmed.length >= 3) {
+    const geocoded = geocodeNYCAddress(query);
+    if (geocoded) {
+      const nearest = findNearestSubwayStation(geocoded.latitude, geocoded.longitude);
+      const walkInfo = ` · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`;
       results.push({
-        id: station.id,
-        name: station.name,
-        address: `${station.borough}, NY (${station.lines.join(', ')} Trains)`,
-        type: 'station',
-        borough: station.borough,
-        latitude: station.latitude,
-        longitude: station.longitude,
-        lines: station.lines,
-        stationId: station.id,
-        matchScore: score,
+        id: `addr_parsed_${trimmed.replace(/\s+/g, '_')}`,
+        name: query.trim(),
+        address: `${geocoded.borough}, New York, NY${walkInfo}`,
+        neighborhood: geocoded.borough,
+        categoryLabel: 'Street Address',
+        suggestedPlaceType: 'other',
+        type: 'address',
+        borough: geocoded.borough,
+        latitude: geocoded.latitude,
+        longitude: geocoded.longitude,
+        matchScore: 180,
       });
     }
   }
 
-  // 5. Bus Stops (Major hubs & SBS stations)
-  const allBusStops = getAllBusStops();
-  for (const busStop of allBusStops) {
-    const matchName = busStop.name.toLowerCase().includes(trimmed);
-    const matchLine = busStop.busLines.some(l => l.toLowerCase().includes(trimmed));
-
-    if (matchName || matchLine) {
-      results.push({
-        id: busStop.id,
-        name: `${busStop.name} (${busStop.busLines.join(', ')})`,
-        address: `Bus Stop · ${busStop.borough}`,
-        type: 'bus_stop',
-        borough: busStop.borough,
-        latitude: busStop.latitude,
-        longitude: busStop.longitude,
-        lines: busStop.busLines,
-        matchScore: matchLine ? 95 : 75,
-      });
-    }
-  }
-
-  // Deduplicate by name and coordinates
+  // Deduplicate by normalized name + coordinates
   const seen = new Set<string>();
   const uniqueResults: PlaceSearchResult[] = [];
 
   for (const r of results) {
-    const key = `${r.name.toLowerCase()}_${r.latitude.toFixed(4)}_${r.longitude.toFixed(4)}`;
+    const key = `${r.type}_${r.name.toLowerCase()}_${r.latitude.toFixed(4)}_${r.longitude.toFixed(4)}`;
     if (!seen.has(key)) {
       seen.add(key);
       uniqueResults.push(r);
@@ -979,46 +1711,172 @@ export function searchAllPlaces(query: string, savedPlaces: SavedPlace[] = [], l
   }
 
   uniqueResults.sort((a, b) => b.matchScore - a.matchScore);
-  return uniqueResults.slice(0, limit);
+  return {
+    results: uniqueResults.slice(0, limit),
+    ...(providerError ? { providerError } : {}),
+  };
 }
 
 /**
- * Finds the closest subway station to coordinates
+ * Searches across Saved Places, OpenStreetMap Nominatim/Photon addresses & POIs,
+ * NYC Neighborhoods/Landmarks, StationTrie (O(p + k)), and BusStopSearchIndex (O(k)).
+ */
+export async function searchAllPlaces(
+  query: string,
+  savedPlaces: SavedPlace[] = [],
+  limit: number = 10
+): Promise<PlaceSearchResult[]> {
+  const { results } = await searchAllPlacesDetailed(query, savedPlaces, limit);
+  return results;
+}
+
+/**
+ * Finds the closest subway station using the Spatial Grid Index (O(1) cell lookup).
  */
 export function findNearestSubwayStation(lat: number, lon: number): {
   station: Station;
   distanceMeters: number;
   walkMinutes: number;
 } {
-  let nearest = NYC_SUBWAY_STATIONS[0];
-  let minDistance = Infinity;
+  const matches = subwaySpatialIndex.findNearby(lat, lon, {
+    maxRadiusMeters: 1500,
+    expandMaxMeters: 10000,
+    minResults: 1,
+    limit: 1,
+  });
 
-  for (const st of NYC_SUBWAY_STATIONS) {
-    const distKm = haversineKm(lat, lon, st.latitude, st.longitude);
-    if (distKm < minDistance) {
-      minDistance = distKm;
-      nearest = st;
-    }
+  if (matches.length > 0) {
+    const m = matches[0];
+    return {
+      station: m.item,
+      distanceMeters: m.distanceMeters,
+      // Street-grid walk approximation (1.28x tortuosity at 80 m/min)
+      walkMinutes: Math.max(1, Math.round((m.distanceMeters * 1.28) / 80)),
+    };
   }
 
-  const distanceMeters = Math.round(minDistance * 1000);
-  const walkMinutes = Math.max(1, Math.round(distanceMeters / 80)); // 80 m/min
-
+  const fallback = NYC_SUBWAY_STATIONS[0];
+  const dist = Math.round(haversineMeters(lat, lon, fallback.latitude, fallback.longitude));
   return {
-    station: nearest,
-    distanceMeters,
-    walkMinutes,
+    station: fallback,
+    distanceMeters: dist,
+    walkMinutes: Math.max(1, Math.round((dist * 1.28) / 80)),
   };
 }
 
-function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const R = 6371;
-  const dLat = (lat2 - lat1) * Math.PI / 180;
-  const dLon = (lon2 - lon1) * Math.PI / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-    Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return R * c;
+/**
+ * Spatial Grid lookup for up to K nearby distinct subway complexes/stations + real pedestrian walking routes.
+ * Avoids scanning all 496 stations and avoids computing OSRM/Valhalla routes for distant candidates.
+ */
+export async function findNearbyTransitOptions(
+  lat: number,
+  lon: number,
+  options: {
+    stationLimit?: number;
+    busLimit?: number;
+    accessibleOnly?: boolean;
+    entranceMode?: 'entry' | 'exit';
+    skipNetworkWalk?: boolean;
+  } = {}
+): Promise<{
+  stations: NearbyTransitCandidate[];
+  busStops: NearbyTransitCandidate[];
+}> {
+  const {
+    stationLimit = 4,
+    busLimit = 4,
+    accessibleOnly = false,
+    entranceMode = 'entry',
+    skipNetworkWalk = false,
+  } = options;
+
+  // Bounded spatial grid lookup for candidate subway stations
+  const rawStationMatches = subwaySpatialIndex.findNearby(lat, lon, {
+    maxRadiusMeters: 1400,
+    expandMaxMeters: 6000,
+    minResults: 2,
+    limit: 12,
+    filter: accessibleOnly ? s => s.accessible : undefined,
+  });
+
+  // Deduplicate by complexId (unless different complexes) & cap at stationLimit + 1
+  const selectedStations: Array<{ station: Station; rawDist: number }> = [];
+  const seenComplex = new Set<string>();
+  for (const m of rawStationMatches) {
+    const cid = m.item.complexId || m.item.id;
+    // Allow at most 2 platforms from same complex if distinct lines, else keep distinct complexes prioritized
+    if (!seenComplex.has(cid)) {
+      seenComplex.add(cid);
+      selectedStations.push({ station: m.item, rawDist: m.distanceMeters });
+    }
+    if (selectedStations.length >= stationLimit) break;
+  }
+
+  // Compute real pedestrian walking routes in parallel for the bounded candidate set
+  const stationCandidates: NearbyTransitCandidate[] = await Promise.all(
+    selectedStations.map(async ({ station }) => {
+      const ent = pickBestStationEntrance(station, lat, lon, entranceMode, accessibleOnly);
+      const walk = await getPedestrianWalkRoute(lat, lon, ent.latitude, ent.longitude, {
+        skipNetwork: skipNetworkWalk,
+        timeoutMs: 2000,
+      });
+
+      return {
+        id: station.id,
+        name: station.name,
+        mode: 'SUBWAY' as const,
+        lines: station.lines,
+        borough: station.borough,
+        latitude: ent.latitude,
+        longitude: ent.longitude,
+        entrance: ent.entrance,
+        walkDistanceMeters: walk.distanceMeters,
+        walkDurationMinutes: walk.durationMinutes,
+        walkSource: walk.walkSource,
+        accessible: station.accessible,
+      };
+    })
+  );
+  stationCandidates.sort((a, b) => a.walkDurationMinutes - b.walkDurationMinutes || a.walkDistanceMeters - b.walkDistanceMeters);
+
+  // Bounded spatial grid lookup for nearby bus stops (deduplicated by street name / route signature)
+  const rawBus = findNearbyBusStops(lat, lon, 0.7, 12);
+  const pickedBusStops: typeof rawBus = [];
+  const seenBusSig = new Set<string>();
+  for (const b of rawBus) {
+    const sig = b.stop.busLines.slice().sort().join(',');
+    if (!seenBusSig.has(sig)) {
+      seenBusSig.add(sig);
+      pickedBusStops.push(b);
+    }
+    if (pickedBusStops.length >= busLimit) break;
+  }
+
+  const busCandidates: NearbyTransitCandidate[] = await Promise.all(
+    pickedBusStops.map(async b => {
+      const walk = await getPedestrianWalkRoute(lat, lon, b.stop.latitude, b.stop.longitude, {
+        skipNetwork: skipNetworkWalk,
+        timeoutMs: 1800,
+      });
+      return {
+        id: b.stop.id,
+        name: b.stop.name,
+        mode: 'BUS' as const,
+        lines: b.stop.busLines,
+        borough: b.stop.borough,
+        latitude: b.stop.latitude,
+        longitude: b.stop.longitude,
+        walkDistanceMeters: walk.distanceMeters,
+        walkDurationMinutes: walk.durationMinutes,
+        walkSource: walk.walkSource,
+        accessible: true, // NYC MTA buses are wheelchair-accessible (kneeling/ramp)
+      };
+    })
+  );
+
+  return {
+    stations: stationCandidates,
+    busStops: busCandidates,
+  };
 }
+

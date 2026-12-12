@@ -3,6 +3,8 @@ import { PlaceSearchResult, SavedPlace } from '@shared/types.js';
 import { api } from '../lib/api.js';
 import { SubwayBullet } from './SubwayBullet.js';
 import { BusBadge } from './BusBadge.js';
+import { PlaceCategoryIcon } from './PlaceCategoryIcon.js';
+import { getPlaceCategoryMeta } from '@shared/placeCategories.js';
 import { 
   Search, 
   MapPin, 
@@ -13,7 +15,9 @@ import {
   Bus, 
   Train,
   Navigation,
-  Compass
+  LocateFixed,
+  Loader2,
+  AlertCircle
 } from 'lucide-react';
 
 interface LocationAutocompleteProps {
@@ -23,9 +27,11 @@ interface LocationAutocompleteProps {
   value: string;
   selectedStationId?: string;
   onChange: (placeName: string, stationId?: string, coords?: { latitude: number; longitude: number }) => void;
+  onSelectPlace?: (place: PlaceSearchResult) => void;
   required?: boolean;
   savedPlaces?: SavedPlace[];
   showQuickShortcuts?: boolean;
+  includeSavedPlaces?: boolean;
 }
 
 export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
@@ -34,13 +40,20 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   placeholder = 'Address, landmark, or transit stop...',
   value,
   onChange,
+  onSelectPlace,
   required = false,
   savedPlaces = [],
   showQuickShortcuts = true,
+  includeSavedPlaces = true,
 }) => {
   const [query, setQuery] = useState(value);
   const [results, setResults] = useState<PlaceSearchResult[]>([]);
   const [isOpen, setIsOpen] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [retryCounter, setRetryCounter] = useState(0);
+  const [isLocating, setIsLocating] = useState(false);
+  const [locationError, setLocationError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -50,26 +63,76 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   }, [value]);
 
   useEffect(() => {
-    let active = true;
-    const fetchResults = async () => {
-      try {
-        const matches = await api.searchPlaces(query);
-        if (active) {
-          setResults(matches);
-        }
-      } catch (err) {
-        console.error(err);
-      }
-    };
+    if (!isOpen) return;
 
-    if (isOpen) {
-      fetchResults();
-    }
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setIsSearching(true);
+      setSearchError(null);
+      try {
+        const res = await api.searchPlacesDetailed(query, 12, controller.signal);
+        const filtered = includeSavedPlaces
+          ? res.results
+          : res.results.filter(m => m.type !== 'saved_place');
+        setResults(filtered);
+        if (res.providerError && filtered.length === 0) {
+          setSearchError(res.providerError);
+        } else if (res.providerError) {
+          setSearchError(res.providerError);
+        }
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.error(err);
+          setResults([]);
+          setSearchError(
+            err?.message || 'Unable to contact location search provider. Please try again.'
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
+      }
+    }, query.trim().length >= 3 ? 280 : 40);
 
     return () => {
-      active = false;
+      clearTimeout(timer);
+      controller.abort();
     };
-  }, [query, isOpen]);
+  }, [query, isOpen, includeSavedPlaces, retryCounter]);
+
+  const handleUseCurrentLocation = () => {
+    if (!navigator.geolocation) {
+      setLocationError('Geolocation is not supported by your browser.');
+      return;
+    }
+    setIsLocating(true);
+    setLocationError(null);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const { latitude, longitude } = pos.coords;
+          const place = await api.reverseGeocode(latitude, longitude);
+          setQuery(place.name);
+          onChange(place.name, place.stationId, { latitude, longitude });
+          setIsOpen(false);
+        } catch {
+          setLocationError('Could not resolve street address for current position.');
+        } finally {
+          setIsLocating(false);
+        }
+      },
+      (err) => {
+        setIsLocating(false);
+        setLocationError(
+          err.code === 1
+            ? 'Location permission denied. Enable browser location access or enter an address.'
+            : 'Unable to determine current location.'
+        );
+      },
+      { enableHighAccuracy: true, timeout: 7000 }
+    );
+  };
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
@@ -84,6 +147,7 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const handleSelect = (place: PlaceSearchResult) => {
     setQuery(place.name);
     onChange(place.name, place.stationId, { latitude: place.latitude, longitude: place.longitude });
+    if (onSelectPlace) onSelectPlace(place);
     setIsOpen(false);
     setSelectedIndex(-1);
   };
@@ -91,6 +155,21 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const handleSelectSavedPreset = (place: SavedPlace) => {
     setQuery(place.name);
     onChange(place.name, place.stationId, { latitude: place.latitude, longitude: place.longitude });
+    if (onSelectPlace) {
+      onSelectPlace({
+        id: place.id,
+        name: place.name,
+        address: place.address,
+        neighborhood: place.neighborhood,
+        borough: place.borough || 'Manhattan',
+        suggestedPlaceType: (place.type as any) || 'other',
+        type: 'saved_place',
+        latitude: place.latitude,
+        longitude: place.longitude,
+        stationId: place.stationId,
+        matchScore: 300,
+      });
+    }
     setIsOpen(false);
   };
 
@@ -113,42 +192,31 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
     }
   };
 
-  // Find Home & Work from saved places if available
-  const homePlace = savedPlaces.find(p => p.type === 'home' || p.name.toLowerCase() === 'home');
-  const workPlace = savedPlaces.find(p => p.type === 'work' || p.name.toLowerCase() === 'work');
-
   return (
     <div className="relative w-full" ref={dropdownRef}>
-      <div className="flex items-center justify-between mb-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 mb-1.5">
         <label htmlFor={id} className="block text-xs font-semibold text-text-secondary uppercase tracking-wider">
           {label}
         </label>
         
-        {/* Quick 1-click Preset Shortcuts (Home / Work) */}
-        {showQuickShortcuts && (homePlace || workPlace) && (
-          <div className="flex items-center gap-1.5">
-            {homePlace && (
-              <button
-                type="button"
-                onClick={() => handleSelectSavedPreset(homePlace)}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-accent bg-slate-100 hover:bg-blue-50 px-2 py-0.5 rounded smooth-transition border border-slate-200/80"
-                title={`Set to Home: ${homePlace.address || homePlace.name}`}
-              >
-                <Home className="w-3 h-3 text-accent" />
-                <span>Home</span>
-              </button>
-            )}
-            {workPlace && (
-              <button
-                type="button"
-                onClick={() => handleSelectSavedPreset(workPlace)}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-accent bg-slate-100 hover:bg-blue-50 px-2 py-0.5 rounded smooth-transition border border-slate-200/80"
-                title={`Set to Work: ${workPlace.address || workPlace.name}`}
-              >
-                <Briefcase className="w-3 h-3 text-amber-600" />
-                <span>Work</span>
-              </button>
-            )}
+        {/* Quick 1-click Preset Shortcuts for all Saved Places (Home, Work, College, Gym, etc.) */}
+        {showQuickShortcuts && savedPlaces.length > 0 && (
+          <div className="flex items-center gap-1.5 flex-wrap justify-end">
+            {savedPlaces.slice(0, 6).map(sp => {
+              const catMeta = getPlaceCategoryMeta(sp.type, sp.name);
+              return (
+                <button
+                  key={sp.id}
+                  type="button"
+                  onClick={() => handleSelectSavedPreset(sp)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600 hover:text-accent bg-slate-100 hover:bg-blue-50 px-2 py-0.5 rounded smooth-transition border border-slate-200/80"
+                  title={`${sp.name} (${catMeta.label}): ${sp.address || ''}`}
+                >
+                  <PlaceCategoryIcon type={sp.type} placeName={sp.name} className="w-3 h-3 shrink-0" />
+                  <span className="max-w-[90px] truncate">{sp.name}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
@@ -191,12 +259,75 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
 
       {isOpen && (
         <div className="absolute z-50 w-full mt-1.5 bg-white border border-slate-200 rounded-card shadow-lifted max-h-80 overflow-y-auto overflow-x-hidden py-1 divide-y divide-slate-100">
+          {/* Current Location Option */}
+          {showQuickShortcuts && (
+            <button
+              type="button"
+              onClick={handleUseCurrentLocation}
+              disabled={isLocating}
+              className="w-full px-3.5 py-2 text-left flex items-center gap-2.5 bg-blue-50/40 hover:bg-blue-50 transition text-xs font-semibold text-accent"
+            >
+              <div className="p-1 rounded-full bg-blue-100 text-accent shrink-0">
+                {isLocating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <LocateFixed className="w-3.5 h-3.5" />}
+              </div>
+              <span>{isLocating ? 'Getting current location...' : 'Use current location (GPS)'}</span>
+            </button>
+          )}
+
+          {locationError && (
+            <div className="px-3.5 py-2 text-[11px] text-amber-800 bg-amber-50">
+              {locationError}
+            </div>
+          )}
+
+          {isSearching && (
+            <div className="px-3.5 py-2.5 text-xs text-text-secondary flex items-center gap-2" role="status">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />
+              <span>Searching NYC addresses, landmarks & transit stops...</span>
+            </div>
+          )}
+
+          {!isSearching && searchError && (
+            <div className="p-3 bg-amber-50/90 text-xs text-amber-950 flex items-start justify-between gap-2" role="alert">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold">Search provider issue</div>
+                  <div className="text-[11px] text-amber-800">{searchError}</div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRetryCounter(c => c + 1)}
+                className="px-2 py-1 text-[11px] font-semibold bg-white border border-amber-300 rounded hover:bg-amber-100 shrink-0"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
           {results.map((place, idx) => {
             const isSaved = place.type === 'saved_place';
             const isSubway = place.type === 'station';
             const isBus = place.type === 'bus_stop';
             const isLandmark = place.type === 'landmark';
             const isAddress = place.type === 'address';
+            const categoryText =
+              place.categoryLabel ||
+              (isSaved ? 'Saved Place' : isSubway ? 'Subway Station' : isBus ? 'Bus Stop' : isLandmark ? 'Landmark' : 'Street Address');
+            const badgeColors = isSaved
+              ? 'bg-blue-100 text-blue-800'
+              : isSubway
+              ? 'bg-indigo-100 text-indigo-800'
+              : isBus
+              ? 'bg-cyan-100 text-cyan-800'
+              : isAddress
+              ? 'bg-emerald-100 text-emerald-800'
+              : 'bg-purple-100 text-purple-800';
+            const areaText =
+              place.neighborhood && place.neighborhood.toLowerCase() !== place.borough.toLowerCase()
+                ? `${place.neighborhood}, ${place.borough}`
+                : place.borough;
 
             return (
               <button
@@ -209,14 +340,10 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                  {/* Type Icon */}
+                  {/* Category / Mode Icon */}
                   <div className="shrink-0 p-1.5 rounded-full bg-slate-100 text-slate-600">
-                    {isSaved ? (
-                      place.name.toLowerCase().includes('home') ? (
-                        <Home className="w-4 h-4 text-accent" />
-                      ) : (
-                        <Briefcase className="w-4 h-4 text-amber-600" />
-                      )
+                    {isSaved || place.suggestedPlaceType && place.suggestedPlaceType !== 'other' ? (
+                      <PlaceCategoryIcon type={place.suggestedPlaceType} placeName={place.name} className="w-4 h-4 text-accent" />
                     ) : isSubway ? (
                       <Train className="w-4 h-4 text-blue-600" />
                     ) : isBus ? (
@@ -231,30 +358,18 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-sm font-semibold text-text-primary truncate">{place.name}</span>
-                      {isSaved && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-blue-100 text-blue-800 uppercase tracking-tight">
-                          Saved
-                        </span>
-                      )}
-                      {isBus && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-cyan-100 text-cyan-800 uppercase tracking-tight">
-                          Bus Stop
-                        </span>
-                      )}
-                      {isAddress && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 uppercase tracking-tight">
-                          Street Address
-                        </span>
-                      )}
-                      {isLandmark && (
-                        <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-purple-100 text-purple-800 uppercase tracking-tight">
-                          Landmark
-                        </span>
-                      )}
+                      <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded uppercase tracking-tight ${badgeColors}`}>
+                        {categoryText}
+                      </span>
                     </div>
                     <div className="text-xs text-text-secondary truncate mt-0.5">
-                      {place.address || place.borough}
+                      {place.address || areaText}
                     </div>
+                    {areaText && (
+                      <div className="text-[10px] text-slate-400 font-medium truncate">
+                        {areaText}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -283,24 +398,18 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
             );
           })}
 
-          {results.length === 0 && query.trim().length > 0 && (
-            <div className="p-3">
-              <button
-                type="button"
-                onClick={() => {
-                  onChange(query.trim(), undefined);
-                  setIsOpen(false);
-                }}
-                className="w-full text-left p-2.5 rounded-lg bg-slate-50 hover:bg-blue-50/80 transition flex items-center gap-2.5 border border-slate-100"
-              >
-                <div className="p-1.5 rounded-full bg-blue-100 text-accent shrink-0">
-                  <Navigation className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="text-xs font-bold text-text-primary">Use exact location: "{query.trim()}"</div>
-                  <div className="text-[11px] text-text-secondary">Direct address geocoding with walking directions to nearest transit</div>
-                </div>
-              </button>
+          {!isSearching && !searchError && results.length === 0 && query.trim().length > 0 && (
+            <div className="p-3.5 text-xs text-text-secondary space-y-1">
+              <div className="font-semibold text-text-primary">No matching NYC location found for "{query.trim()}"</div>
+              <div className="text-[11px]">
+                Try a street address (e.g. "96-03 Liberty Ave" or "350 5th Ave"), landmark, bus stop, or subway station.
+              </div>
+            </div>
+          )}
+
+          {results.some(r => r.id.startsWith('nominatim_') || r.id.startsWith('photon_')) && (
+            <div className="px-3.5 py-1.5 text-[10px] text-slate-400 bg-slate-50/70">
+              Address search © OpenStreetMap contributors
             </div>
           )}
         </div>

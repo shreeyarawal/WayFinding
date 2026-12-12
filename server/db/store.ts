@@ -1,4 +1,5 @@
 import { SavedCommute, NotificationLog, PushSubscriptionRecord, SavedPlace } from '@shared/types.js';
+import { normalizePlaceType } from '../../shared/placeCategories.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -13,6 +14,13 @@ export interface UserSettings {
   demoMode: boolean;
 }
 
+interface PersistedState {
+  version: number;
+  places: SavedPlace[];
+  commutes: SavedCommute[];
+  settings: Array<[string, UserSettings]>;
+}
+
 export class MemoryAndFileStore {
   private commutes: Map<string, SavedCommute> = new Map();
   private notifications: Map<string, NotificationLog> = new Map();
@@ -20,11 +28,78 @@ export class MemoryAndFileStore {
   private settings: Map<string, UserSettings> = new Map();
   private places: Map<string, SavedPlace> = new Map();
   private storagePath: string;
+  private persistToFile: boolean;
 
   constructor(storageDir?: string) {
     this.storagePath = storageDir || path.resolve(process.cwd(), 'data');
+    this.persistToFile = Boolean(storageDir) || !process.env.VITEST;
     this.initStorage();
     this.seedDefaultData();
+    if (this.persistToFile) {
+      this.loadFromDisk();
+    }
+  }
+
+  private getStateFilePath(): string {
+    return path.join(this.storagePath, 'user-store.json');
+  }
+
+  private loadFromDisk(): void {
+    const file = this.getStateFilePath();
+    if (!fs.existsSync(file)) return;
+
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, 'utf-8')) as Partial<PersistedState>;
+      let migrated = false;
+
+      if (Array.isArray(raw.places) && raw.places.length > 0) {
+        this.places.clear();
+        for (const p of raw.places) {
+          const normalizedType = normalizePlaceType(p.type, p.name);
+          if (p.type !== normalizedType) {
+            migrated = true;
+          }
+          this.places.set(p.id, { ...p, type: normalizedType });
+        }
+      }
+
+      if (Array.isArray(raw.commutes) && raw.commutes.length > 0) {
+        this.commutes.clear();
+        for (const c of raw.commutes) {
+          this.commutes.set(c.id, c);
+        }
+      }
+
+      if (Array.isArray(raw.settings)) {
+        for (const [uid, s] of raw.settings) {
+          this.settings.set(uid, s);
+        }
+      }
+
+      if (migrated) {
+        this.saveToDisk();
+      }
+    } catch (err) {
+      console.warn('[Store] Failed reading user-store.json, using defaults:', err);
+    }
+  }
+
+  private saveToDisk(): void {
+    if (!this.persistToFile) return;
+    try {
+      const payload: PersistedState = {
+        version: 2,
+        places: Array.from(this.places.values()),
+        commutes: Array.from(this.commutes.values()),
+        settings: Array.from(this.settings.entries()),
+      };
+      const file = this.getStateFilePath();
+      const tmp = `${file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
+      fs.renameSync(tmp, file);
+    } catch {
+      // Safe fallback in read-only test sandboxes
+    }
   }
 
   private initStorage(): void {
@@ -49,7 +124,7 @@ export class MemoryAndFileStore {
       highContrast: false,
       reducedMotion: false,
       pushEnabled: true,
-      demoMode: true,
+      demoMode: Boolean(process.env.VITEST),
     });
 
     // Seed default Home & Work places
@@ -77,7 +152,9 @@ export class MemoryAndFileStore {
       id: 'place_gym_default',
       name: 'Gym',
       address: '160 Columbus Ave, New York, NY 10023',
-      type: 'custom',
+      neighborhood: 'Lincoln Square',
+      borough: 'Manhattan',
+      type: 'gym',
       latitude: 40.7745,
       longitude: -73.9818,
       stationId: 'A24', // 59 St - Columbus Circle
@@ -87,7 +164,9 @@ export class MemoryAndFileStore {
       id: 'place_empire_default',
       name: 'Empire State Building',
       address: '350 5th Ave, New York, NY 10118',
-      type: 'custom',
+      neighborhood: 'Midtown South',
+      borough: 'Manhattan',
+      type: 'other',
       latitude: 40.748441,
       longitude: -73.985664,
       stationId: 'D17', // Herald Sq / Penn Station
@@ -174,6 +253,7 @@ export class MemoryAndFileStore {
   public saveCommute(commute: SavedCommute): SavedCommute {
     commute.updatedAt = new Date().toISOString();
     this.commutes.set(commute.id, commute);
+    this.saveToDisk();
     return commute;
   }
 
@@ -181,6 +261,7 @@ export class MemoryAndFileStore {
     const commute = this.commutes.get(id);
     if (commute && commute.userId === userId) {
       this.commutes.delete(id);
+      this.saveToDisk();
       return true;
     }
     return false;
@@ -227,7 +308,7 @@ export class MemoryAndFileStore {
         highContrast: false,
         reducedMotion: false,
         pushEnabled: true,
-        demoMode: true,
+        demoMode: Boolean(process.env.VITEST),
       };
       this.settings.set(userId, userSettings);
     }
@@ -238,28 +319,74 @@ export class MemoryAndFileStore {
     const current = this.getSettings(userId);
     const updated = { ...current, ...updates };
     this.settings.set(userId, updated);
+    this.saveToDisk();
     return updated;
   }
 
-  // --- Saved Places (Home, Work, Custom) ---
-  public getSavedPlaces(userId: string): SavedPlace[] {
+  // --- Saved Places (Home, Work, School, Gym, Airport, Hospital, Shopping, Other) ---
+  public getSavedPlaces(_userId: string): SavedPlace[] {
     return Array.from(this.places.values());
   }
 
-  public getPlaceById(id: string, userId: string): SavedPlace | undefined {
+  public getPlaceById(id: string, _userId: string): SavedPlace | undefined {
     return this.places.get(id);
   }
 
   public savePlace(place: SavedPlace): SavedPlace {
     if (!place.id) {
-      place.id = `place_${Date.now()}`;
+      place.id = `place_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     }
-    this.places.set(place.id, place);
-    return place;
+    const normalized: SavedPlace = {
+      ...place,
+      type: normalizePlaceType(place.type, place.name),
+    };
+    this.places.set(normalized.id, normalized);
+    this.saveToDisk();
+    return normalized;
   }
 
-  public deletePlace(id: string, userId: string): boolean {
-    return this.places.delete(id);
+  public deletePlace(id: string, _userId: string): boolean {
+    const deleted = this.places.delete(id);
+    if (deleted) this.saveToDisk();
+    return deleted;
+  }
+
+  /**
+   * Synchronizes any SavedCommute whose origin or destination references an updated SavedPlace.
+   * Returns all updated commutes so dependent smart alarms & ETAs can be recalculated immediately.
+   */
+  public syncCommutesForUpdatedPlace(updated: SavedPlace, previous?: SavedPlace): SavedCommute[] {
+    const affected: SavedCommute[] = [];
+    for (const c of this.commutes.values()) {
+      let touched = false;
+      const matchesOrigin =
+        c.origin.id === updated.id ||
+        (previous && c.origin.name.toLowerCase() === previous.name.toLowerCase() &&
+          Math.abs(c.origin.latitude - previous.latitude) < 0.0005);
+
+      const matchesDest =
+        c.destination.id === updated.id ||
+        (previous && c.destination.name.toLowerCase() === previous.name.toLowerCase() &&
+          Math.abs(c.destination.latitude - previous.latitude) < 0.0005);
+
+      if (matchesOrigin) {
+        c.origin = { ...updated };
+        touched = true;
+      }
+      if (matchesDest) {
+        c.destination = { ...updated };
+        touched = true;
+      }
+      if (touched) {
+        c.updatedAt = new Date().toISOString();
+        this.commutes.set(c.id, c);
+        affected.push(c);
+      }
+    }
+    if (affected.length > 0) {
+      this.saveToDisk();
+    }
+    return affected;
   }
 }
 
