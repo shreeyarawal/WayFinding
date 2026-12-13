@@ -1,30 +1,10 @@
 import express from 'express';
-import cors from 'cors';
 import path from 'path';
-import { fileURLToPath } from 'url';
-import { apiRouter } from './api/routes.js';
+import { createApp } from './app.js';
 import { commuteMonitorService } from './monitoring/monitor.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-const app = express();
+const app = createApp();
 const PORT = process.env.PORT || 3001;
-
-app.use(cors());
-app.use(express.json());
-
-// API Routes
-app.use('/api', apiRouter);
-
-// Health check
-app.get('/health', (_req, res) => {
-  res.json({
-    status: 'healthy',
-    service: 'Way Finding NYC Transit API',
-    timestamp: new Date().toISOString(),
-  });
-});
 
 // Serve frontend build in production
 // Use process.cwd() so the path resolves correctly whether running from
@@ -47,10 +27,10 @@ app.get('*', (_req, res, next) => {
   });
 });
 
-const server = app.listen(PORT, () => {
+app.listen(PORT, () => {
   console.log(`[Way Finding Server] Running on http://localhost:${PORT}`);
   console.log(`[Way Finding Server] Transit monitoring initialized in America/New_York`);
-  
+
   // Initialize periodic monitoring sweep every 60 seconds
   setInterval(() => {
     commuteMonitorService.refreshAllMonitoredCommutes().catch(err => {
@@ -58,5 +38,3 @@ const server = app.listen(PORT, () => {
     });
   }, 60000);
 });
-
-export { app, server };

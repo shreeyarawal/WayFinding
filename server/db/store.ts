@@ -1,6 +1,7 @@
 import { SavedCommute, NotificationLog, PushSubscriptionRecord, SavedPlace } from '@shared/types.js';
 import { normalizePlaceType } from '../../shared/placeCategories.js';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 
 export interface UserSettings {
@@ -31,7 +32,10 @@ export class MemoryAndFileStore {
   private persistToFile: boolean;
 
   constructor(storageDir?: string) {
-    this.storagePath = storageDir || path.resolve(process.cwd(), 'data');
+    const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+    this.storagePath =
+      storageDir ||
+      (isVercel ? path.join(os.tmpdir(), 'way-finding-data') : path.resolve(process.cwd(), 'data'));
     this.persistToFile = Boolean(storageDir) || !process.env.VITEST;
     this.initStorage();
     this.seedDefaultData();

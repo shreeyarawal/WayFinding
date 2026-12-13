@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { Station, StationEntrance } from '@shared/types.js';
 import { NYC_TRANSIT_LINES } from '../../shared/transitLines.js';
 import { SpatialGridIndex } from './spatialIndex.js';
@@ -63,9 +64,12 @@ interface RawSubwayFile {
 }
 
 function loadSubwayDataset(): SubwayGraphDataset {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(process.cwd(), 'data/mta-subway.json'),
     path.resolve(process.cwd(), '../data/mta-subway.json'),
+    path.resolve(moduleDir, '../../data/mta-subway.json'),
+    path.resolve(moduleDir, '../../../data/mta-subway.json'),
   ];
 
   for (const filePath of candidates) {

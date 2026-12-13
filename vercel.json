@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "installCommand": "npm install",
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "data/{mta-bus.json,mta-subway.json}",
+      "maxDuration": 30
+    }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/health", "destination": "/api" },
+    { "source": "/((?!api/|assets/|favicon-32x32\\.png|apple-touch-icon\\.png|icon-192\\.png|icon-512\\.png|way-finding-logo\\.png|manifest\\.webmanifest).*)", "destination": "/index.html" }
+  ]
+}

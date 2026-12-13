@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { BusLine, BusStop } from '@shared/types.js';
 import { SpatialGridIndex } from './spatialIndex.js';
 
@@ -56,9 +57,12 @@ function loadBusDataset(): {
   stops: BusStop[];
   stopMap: Map<string, BusStop>;
 } {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.resolve(process.cwd(), 'data/mta-bus.json'),
     path.resolve(process.cwd(), '../data/mta-bus.json'),
+    path.resolve(moduleDir, '../../data/mta-bus.json'),
+    path.resolve(moduleDir, '../../../data/mta-bus.json'),
   ];
 
   for (const filePath of candidates) {
