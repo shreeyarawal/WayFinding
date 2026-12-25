@@ -9,7 +9,8 @@ import {
   Station,
   SavedPlace,
   BusLine,
-  TripPlanDetailedResponse
+  TripPlanDetailedResponse,
+  WeatherAlertsResponse
 } from '@shared/types.js';
 import { api } from './lib/api.js';
 import { Navigation, NavTab } from './components/Navigation.js';
@@ -35,6 +36,7 @@ export function App() {
   const [feedStatuses, setFeedStatuses] = useState<FeedStatus[]>([]);
   const [notifications, setNotifications] = useState<NotificationLog[]>([]);
   const [settings, setSettings] = useState<any>(null);
+  const [weatherAlerts, setWeatherAlerts] = useState<WeatherAlertsResponse | null>(null);
 
   // Active Trip Planner State (when viewing routes or planning new trip)
   const [activeTripDetails, setActiveTripDetails] = useState<TripPlanDetailedResponse | null>(null);
@@ -63,6 +65,7 @@ export function App() {
         userSettings,
         places,
         buses,
+        weather,
       ] = await Promise.all([
         api.getNextCommute(),
         api.getCommutes(),
@@ -74,6 +77,7 @@ export function App() {
         api.getSettings(),
         api.getSavedPlaces(),
         api.getBusLines(),
+        api.getWeatherAlerts().catch(() => null),
       ]);
 
       setNextCommute(next);
@@ -86,6 +90,7 @@ export function App() {
       setSettings(userSettings);
       setSavedPlaces(places);
       setBusLines(buses);
+      setWeatherAlerts(weather);
     } catch (err) {
       console.error('Failed to load initial data:', err);
     } finally {
@@ -182,6 +187,12 @@ export function App() {
     await loadAllData();
   };
 
+  const handleTriggerWeatherSimulation = async () => {
+    const res = await api.simulateSnowAdvisory();
+    setWeatherAlerts(res.weather);
+    await loadAllData();
+  };
+
   const handleMarkNotificationRead = async (id: string) => {
     await api.markNotificationRead(id);
     setNotifications(prev => prev.map(n => n.id === id ? { ...n, read: true } : n));
@@ -244,6 +255,8 @@ export function App() {
                 savedCommutes={savedCommutes}
                 savedPlaces={savedPlaces}
                 activeAlerts={alerts}
+                weatherAlerts={weatherAlerts}
+                demoModeEnabled={Boolean(settings?.demoMode)}
                 isLoading={isLoading}
                 onPlanTrip={handlePlanTrip}
                 onViewRoute={handleViewCommuteRoute}
@@ -284,8 +297,14 @@ export function App() {
                 onUpdateSettings={async (updates) => {
                   const updated = await api.updateSettings(updates);
                   setSettings(updated);
+                  if (updates.demoMode === false) {
+                    const refreshedWeather = await api.getWeatherAlerts().catch(() => null);
+                    setWeatherAlerts(refreshedWeather);
+                  }
+                  await loadAllData();
                 }}
                 onTriggerDisruptionTest={handleTriggerDisruptionTest}
+                onTriggerWeatherSimulation={handleTriggerWeatherSimulation}
                 onResolveDisruptions={handleResolveDisruptions}
               />
             )}

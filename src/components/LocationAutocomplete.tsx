@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useId } from 'react';
 import { PlaceSearchResult, SavedPlace } from '@shared/types.js';
 import { api } from '../lib/api.js';
 import { SubwayBullet } from './SubwayBullet.js';
@@ -6,11 +6,8 @@ import { BusBadge } from './BusBadge.js';
 import { PlaceCategoryIcon } from './PlaceCategoryIcon.js';
 import { getPlaceCategoryMeta } from '@shared/placeCategories.js';
 import { 
-  Search, 
   MapPin, 
   X, 
-  Home, 
-  Briefcase, 
   Building2, 
   Bus, 
   Train,
@@ -19,6 +16,14 @@ import {
   Loader2,
   AlertCircle
 } from 'lucide-react';
+
+// Client-side bounded LRU cache for instant backspace/re-type responsiveness (TTL: 5 min)
+const CLIENT_CACHE_MAX = 150;
+const CLIENT_CACHE_TTL_MS = 5 * 60 * 1000;
+const clientAutocompleteCache = new Map<
+  string,
+  { results: PlaceSearchResult[]; providerError?: string; timestamp: number }
+>();
 
 interface LocationAutocompleteProps {
   id?: string;
@@ -32,6 +37,8 @@ interface LocationAutocompleteProps {
   savedPlaces?: SavedPlace[];
   showQuickShortcuts?: boolean;
   includeSavedPlaces?: boolean;
+  focusCoordinates?: { latitude: number; longitude: number } | null;
+  preferredBorough?: string;
 }
 
 export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
@@ -45,7 +52,11 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   savedPlaces = [],
   showQuickShortcuts = true,
   includeSavedPlaces = true,
+  focusCoordinates = null,
+  preferredBorough,
 }) => {
+  const autoId = useId();
+  const listboxId = `${id || autoId}-listbox`;
   const [query, setQuery] = useState(value);
   const [results, setResults] = useState<PlaceSearchResult[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -57,6 +68,8 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   const [selectedIndex, setSelectedIndex] = useState(-1);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     setQuery(value);
@@ -65,23 +78,63 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    const trimmed = query.trim();
+    const focusKey =
+      focusCoordinates && Number.isFinite(focusCoordinates.latitude)
+        ? `${focusCoordinates.latitude.toFixed(2)},${focusCoordinates.longitude.toFixed(2)}`
+        : 'none';
+    const cacheKey = `${trimmed.toLowerCase()}|${focusKey}|${preferredBorough || ''}|${includeSavedPlaces ? '1' : '0'}`;
+
+    const cached = retryCounter === 0 ? clientAutocompleteCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.timestamp < CLIENT_CACHE_TTL_MS && trimmed.length >= 2) {
+      setResults(cached.results);
+      setSearchError(cached.providerError || null);
+      setIsSearching(false);
+      setSelectedIndex(-1);
+      return;
+    }
+
     const controller = new AbortController();
+    const seq = ++requestSeqRef.current;
+
     const timer = setTimeout(async () => {
       setIsSearching(true);
       setSearchError(null);
       try {
-        const res = await api.searchPlacesDetailed(query, 12, controller.signal);
+        const res = await api.searchPlacesDetailed(
+          query,
+          8,
+          controller.signal,
+          focusCoordinates
+            ? { focusLat: focusCoordinates.latitude, focusLon: focusCoordinates.longitude, borough: preferredBorough }
+            : preferredBorough
+            ? { borough: preferredBorough }
+            : undefined
+        );
+
+        // Ignore outdated response if a newer query was already issued
+        if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+
         const filtered = includeSavedPlaces
           ? res.results
           : res.results.filter(m => m.type !== 'saved_place');
         setResults(filtered);
-        if (res.providerError && filtered.length === 0) {
-          setSearchError(res.providerError);
-        } else if (res.providerError) {
-          setSearchError(res.providerError);
+        setSelectedIndex(-1);
+        setSearchError(res.providerError || null);
+
+        if (trimmed.length >= 2 && (!res.providerError || filtered.length > 0)) {
+          if (clientAutocompleteCache.size >= CLIENT_CACHE_MAX) {
+            const oldestKey = clientAutocompleteCache.keys().next().value;
+            if (oldestKey !== undefined) clientAutocompleteCache.delete(oldestKey);
+          }
+          clientAutocompleteCache.set(cacheKey, {
+            results: filtered,
+            providerError: res.providerError,
+            timestamp: Date.now(),
+          });
         }
       } catch (err: any) {
-        if (err?.name !== 'AbortError') {
+        if (err?.name !== 'AbortError' && seq === requestSeqRef.current) {
           console.error(err);
           setResults([]);
           setSearchError(
@@ -89,17 +142,23 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           );
         }
       } finally {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && seq === requestSeqRef.current) {
           setIsSearching(false);
         }
       }
-    }, query.trim().length >= 3 ? 280 : 40);
+    }, trimmed.length >= 2 ? 220 : 40);
 
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [query, isOpen, includeSavedPlaces, retryCounter]);
+  }, [query, isOpen, includeSavedPlaces, retryCounter, focusCoordinates?.latitude, focusCoordinates?.longitude, preferredBorough]);
+
+  useEffect(() => {
+    if (selectedIndex >= 0 && optionRefs.current[selectedIndex]) {
+      optionRefs.current[selectedIndex]?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [selectedIndex]);
 
   const handleUseCurrentLocation = () => {
     if (!navigator.geolocation) {
@@ -115,7 +174,9 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           const place = await api.reverseGeocode(latitude, longitude);
           setQuery(place.name);
           onChange(place.name, place.stationId, { latitude, longitude });
+          if (onSelectPlace) onSelectPlace(place);
           setIsOpen(false);
+          setSelectedIndex(-1);
         } catch {
           setLocationError('Could not resolve street address for current position.');
         } finally {
@@ -135,13 +196,13 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
   };
 
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
+    const handleClickOutside = (e: PointerEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     };
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handleClickOutside);
+    return () => document.removeEventListener('pointerdown', handleClickOutside);
   }, []);
 
   const handleSelect = (place: PlaceSearchResult) => {
@@ -227,13 +288,18 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
           id={id}
           ref={inputRef}
           type="text"
+          role="combobox"
+          aria-expanded={isOpen}
+          aria-autocomplete="list"
+          aria-controls={listboxId}
+          aria-activedescendant={selectedIndex >= 0 ? `${listboxId}-opt-${selectedIndex}` : undefined}
           value={query}
           placeholder={placeholder}
           required={required}
           autoComplete="off"
           onChange={(e) => {
             setQuery(e.target.value);
-            onChange(e.target.value, undefined);
+            onChange(e.target.value, undefined, undefined);
             setIsOpen(true);
           }}
           onFocus={() => setIsOpen(true)}
@@ -245,7 +311,7 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
             type="button"
             onClick={() => {
               setQuery('');
-              onChange('', undefined);
+              onChange('', undefined, undefined);
               setIsOpen(false);
               inputRef.current?.focus();
             }}
@@ -258,7 +324,11 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
       </div>
 
       {isOpen && (
-        <div className="absolute z-50 w-full mt-1.5 bg-white border border-slate-200 rounded-card shadow-lifted max-h-80 overflow-y-auto overflow-x-hidden py-1 divide-y divide-slate-100">
+        <div
+          id={listboxId}
+          role="listbox"
+          className="absolute z-50 w-full mt-1.5 bg-white border border-slate-200 rounded-card shadow-lifted max-h-80 overflow-y-auto overflow-x-hidden py-1 divide-y divide-slate-100"
+        >
           {/* Current Location Option */}
           {showQuickShortcuts && (
             <button
@@ -332,11 +402,17 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
             return (
               <button
                 key={`${place.type}-${place.id}-${idx}`}
+                id={`${listboxId}-opt-${idx}`}
+                role="option"
+                aria-selected={idx === selectedIndex}
+                ref={(el) => {
+                  optionRefs.current[idx] = el;
+                }}
                 type="button"
                 onClick={() => handleSelect(place)}
                 onMouseEnter={() => setSelectedIndex(idx)}
-                className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 smooth-transition ${
-                  idx === selectedIndex ? 'bg-slate-50' : 'hover:bg-slate-50'
+                className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2.5 smooth-transition touch-manipulation ${
+                  idx === selectedIndex ? 'bg-blue-50/70' : 'hover:bg-slate-50 active:bg-blue-50/50'
                 }`}
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -407,9 +483,9 @@ export const LocationAutocomplete: React.FC<LocationAutocompleteProps> = ({
             </div>
           )}
 
-          {results.some(r => r.id.startsWith('nominatim_') || r.id.startsWith('photon_')) && (
+          {results.some(r => r.id.startsWith('geosearch_') || r.id.startsWith('nominatim_') || r.id.startsWith('photon_')) && (
             <div className="px-3.5 py-1.5 text-[10px] text-slate-400 bg-slate-50/70">
-              Address search © OpenStreetMap contributors
+              NYC GeoSearch &amp; OpenStreetMap contributors
             </div>
           )}
         </div>

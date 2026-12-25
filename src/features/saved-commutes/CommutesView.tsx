@@ -629,6 +629,7 @@ export const CommutesView: React.FC<CommutesViewProps> = ({
                 label="Destination (Work, Address, Landmark, or Stop)"
                 value={destName}
                 savedPlaces={savedPlaces}
+                focusCoordinates={originCoords}
                 onChange={(name, id, coords) => {
                   setFormError(null);
                   setDestName(name);

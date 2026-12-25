@@ -4,6 +4,7 @@ import { stationTrie } from '../transit/autocomplete.js';
 import { transitRouter } from '../routing/router.js';
 import { dbStore } from '../db/store.js';
 import { mtaFeedClient } from '../transit/feedClient.js';
+import { weatherService } from '../weather/weatherService.js';
 import { commuteMonitorService } from '../monitoring/monitor.js';
 import { SavedCommute, ServiceAlert, SavedPlace } from '@shared/types.js';
 import { normalizePlaceType } from '../../shared/placeCategories.js';
@@ -193,10 +194,25 @@ async function resolveCommuteEndpoint(
 // --- PLACES & UNIFIED AUTOCOMPLETE (Home, Work, Addresses, Landmarks, Stations, Buses) ---
 apiRouter.get('/places/search', async (req, res) => {
   const query = (req.query.q as string) || '';
-  const limit = parseInt(req.query.limit as string) || 10;
+  const limit = Math.min(20, Math.max(1, parseInt(req.query.limit as string) || 8));
+  const focusLatRaw = parseFloat(req.query.focusLat as string);
+  const focusLonRaw = parseFloat(req.query.focusLon as string);
+  const borough = typeof req.query.borough === 'string' && req.query.borough.trim()
+    ? req.query.borough.trim()
+    : undefined;
+
+  const hasValidFocus = isValidNycCoordinate(focusLatRaw, focusLonRaw);
+  const searchOptions =
+    hasValidFocus || borough
+      ? {
+          ...(hasValidFocus ? { focusLat: focusLatRaw, focusLon: focusLonRaw } : {}),
+          ...(borough ? { borough } : {}),
+        }
+      : undefined;
+
   const userPlaces = dbStore.getSavedPlaces(CURRENT_USER_ID);
   try {
-    const detailed = await searchAllPlacesDetailed(query, userPlaces, limit);
+    const detailed = await searchAllPlacesDetailed(query, userPlaces, limit, searchOptions);
     res.json(detailed);
   } catch (err: any) {
     console.error('[API] Places search error:', err);
@@ -792,6 +808,19 @@ apiRouter.post('/notifications/:id/read', (req, res) => {
   res.json({ success });
 });
 
+// --- WEATHER & COMMUTE ALERTS ---
+apiRouter.get('/weather', async (_req, res) => {
+  try {
+    const settings = dbStore.getSettings(CURRENT_USER_ID);
+    const commutes = dbStore.getCommutes(CURRENT_USER_ID);
+    const weather = await weatherService.getCommuteWeatherAlerts(commutes, Boolean(settings.demoMode));
+    res.json(weather);
+  } catch (err: any) {
+    console.error('[API] GET /weather failed:', err);
+    res.status(500).json({ error: 'Unable to fetch weather conditions right now.' });
+  }
+});
+
 // --- SETTINGS ---
 apiRouter.get('/settings', (_req, res) => {
   const settings = dbStore.getSettings(CURRENT_USER_ID);
@@ -801,7 +830,30 @@ apiRouter.get('/settings', (_req, res) => {
 apiRouter.put('/settings', (req, res) => {
   const settings = dbStore.updateSettings(CURRENT_USER_ID, req.body);
   mtaFeedClient.setDemoMode(settings.demoMode);
+  weatherService.setDemoMode(Boolean(settings.demoMode));
   res.json({ settings });
+});
+
+// --- SIMULATION / TESTING HOOKS ---
+apiRouter.post('/simulate/weather', (req, res) => {
+  try {
+    const settings = dbStore.getSettings(CURRENT_USER_ID);
+    if (!settings.demoMode) {
+      return res.status(400).json({
+        error: 'Enable Demo Mode in Settings before simulating a snow advisory.',
+      });
+    }
+    const commutes = dbStore.getCommutes(CURRENT_USER_ID);
+    const result = weatherService.simulateSnowAdvisory(commutes, true);
+    res.json({ success: true, weather: result });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Unable to simulate weather alert.' });
+  }
+});
+
+apiRouter.post('/simulate/weather/resolve', (_req, res) => {
+  weatherService.clearSimulatedWeather();
+  res.json({ success: true });
 });
 
 // --- SIMULATION / TESTING HOOKS ---
@@ -840,6 +892,7 @@ apiRouter.post('/simulate/disruption', async (req, res) => {
 
 apiRouter.post('/simulate/resolve', async (_req, res) => {
   mtaFeedClient.clearSyntheticDisruptions();
+  weatherService.clearSimulatedWeather();
   await commuteMonitorService.refreshAllMonitoredCommutes();
-  res.json({ success: true, message: 'All disruptions resolved.' });
+  res.json({ success: true, message: 'All disruptions and simulated alerts resolved.' });
 });

@@ -18,7 +18,8 @@ import {
   Trash2,
   Edit2,
   Check,
-  X
+  X,
+  CloudSnow
 } from 'lucide-react';
 
 interface SettingsViewProps {
@@ -28,6 +29,7 @@ interface SettingsViewProps {
   onSavePlace?: (place: Partial<SavedPlace>) => Promise<void>;
   onDeletePlace?: (id: string) => Promise<void>;
   onTriggerDisruptionTest: () => Promise<void>;
+  onTriggerWeatherSimulation?: () => Promise<void>;
   onResolveDisruptions: () => Promise<void>;
 }
 
@@ -38,6 +40,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSavePlace,
   onDeletePlace,
   onTriggerDisruptionTest,
+  onTriggerWeatherSimulation,
   onResolveDisruptions,
 }) => {
   const [isSimulating, setIsSimulating] = useState(false);
@@ -172,7 +175,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setIsSimulating(true);
     try {
       await onResolveDisruptions();
-      setSimMessage('All synthetic disruptions resolved. Service restored.');
+      setSimMessage('All synthetic disruptions and demo weather alerts cleared.');
+    } catch (err: any) {
+      setSimMessage(`Error: ${err.message}`);
+    } finally {
+      setIsSimulating(false);
+    }
+  };
+
+  const handleSimulateWeather = async () => {
+    if (!onTriggerWeatherSimulation) return;
+    setIsSimulating(true);
+    setSimMessage(null);
+    try {
+      await onTriggerWeatherSimulation();
+      setSimMessage('Demo-only Snow Advisory triggered! Return to Home to view the simulated weather alert above Next Commute.');
     } catch (err: any) {
       setSimMessage(`Error: ${err.message}`);
     } finally {
@@ -298,28 +315,53 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Demo Mode uses realistic NYC subway incident scenarios to evaluate commute monitoring and alternative routing without waiting for real-world transit breakdowns.
         </p>
 
-        {/* Synthetic Disruption Actions */}
+        {/* Synthetic Disruption & Weather Simulation Actions (Demo-Only) */}
         <div className="p-4 rounded-lg bg-white border border-slate-200/90 space-y-3">
-          <div className="text-xs font-bold text-text-primary">Simulate Service Changes:</div>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="text-xs font-bold text-text-primary">Demo-Only Simulations (Synthetic):</div>
+            <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
+              Never Shown as Real Data
+            </span>
+          </div>
           <div className="flex flex-wrap gap-2">
             <button
+              type="button"
               onClick={handleSimulateDisruption}
-              disabled={isSimulating}
+              disabled={isSimulating || !(settings?.demoMode ?? true)}
               className="px-3.5 py-2 bg-red-600 hover:bg-red-700 active:bg-red-800 disabled:opacity-50 text-white text-xs font-semibold rounded-subtle smooth-transition shadow-sm flex items-center gap-1.5"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
               <span>Simulate 1 Train Delay (+18m)</span>
             </button>
 
+            {onTriggerWeatherSimulation && (
+              <button
+                type="button"
+                onClick={handleSimulateWeather}
+                disabled={isSimulating || !(settings?.demoMode ?? true)}
+                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 active:bg-amber-800 disabled:opacity-50 text-white text-xs font-semibold rounded-subtle smooth-transition shadow-sm flex items-center gap-1.5"
+              >
+                <CloudSnow className="w-3.5 h-3.5" />
+                <span>Simulate Snow Advisory</span>
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={handleResolve}
               disabled={isSimulating}
-              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-subtle smooth-transition"
+              className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-subtle smooth-transition flex items-center gap-1.5"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Restore Good Service</span>
+              <span>Restore Good Service &amp; Clear Demo Alerts</span>
             </button>
           </div>
+
+          {!(settings?.demoMode ?? true) && (
+            <p className="text-[11px] text-slate-500">
+              Demo Mode is currently disabled. Turn Demo Mode ON above to run synthetic transit or snow simulations.
+            </p>
+          )}
 
           {simMessage && (
             <div className="text-xs font-medium text-slate-800 bg-slate-50 p-2.5 rounded border border-slate-200">
@@ -484,7 +526,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 ) : (
                   <p className="text-[11px] text-text-secondary mt-1">
-                    Type at least 3 characters and pick a verified location from the suggestions.
+                    Type at least 2 characters (e.g. 40-40 79, LaGuardia, Times Sq) and pick a verified location.
                   </p>
                 )}
               </div>

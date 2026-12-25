@@ -304,6 +304,7 @@ export const TripPlannerView: React.FC<TripPlannerViewProps> = ({
                 label="Destination"
                 value={destName}
                 savedPlaces={savedPlaces}
+                focusCoordinates={originCoords}
                 onChange={(name, stId, coords) => {
                   setDestName(name);
                   setDestStationId(stId);

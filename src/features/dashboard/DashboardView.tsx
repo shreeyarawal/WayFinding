@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { SavedCommute, RouteOption, ServiceAlert, SavedPlace } from '@shared/types.js';
+import { SavedCommute, RouteOption, ServiceAlert, SavedPlace, WeatherAlertsResponse } from '@shared/types.js';
 import { StatusChip } from '../../components/StatusChip.js';
 import { SubwayBullet } from '../../components/SubwayBullet.js';
 import { BusBadge } from '../../components/BusBadge.js';
@@ -23,7 +23,11 @@ import {
   Bus,
   Train,
   Zap,
-  ExternalLink
+  ExternalLink,
+  CloudSnow,
+  CloudRain,
+  Wind,
+  Thermometer
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -31,6 +35,8 @@ interface DashboardViewProps {
   savedCommutes: SavedCommute[];
   savedPlaces?: SavedPlace[];
   activeAlerts: ServiceAlert[];
+  weatherAlerts?: WeatherAlertsResponse | null;
+  demoModeEnabled?: boolean;
   isLoading: boolean;
   onPlanTrip: (payload: {
     originName: string;
@@ -56,6 +62,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   savedCommutes,
   savedPlaces = [],
   activeAlerts,
+  weatherAlerts = null,
+  demoModeEnabled = true,
   isLoading,
   onPlanTrip,
   onViewRoute,
@@ -78,19 +86,32 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const handleTripSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!originName || !destName) return;
+    const trimmedOrigin = originName.trim();
+    const trimmedDest = destName.trim();
+    if (!trimmedOrigin || !trimmedDest) return;
+
+    const matchedOrigin = savedPlaces.find(
+      p => p.name.trim().toLowerCase() === trimmedOrigin.toLowerCase()
+    );
+    const matchedDest = savedPlaces.find(
+      p => p.name.trim().toLowerCase() === trimmedDest.toLowerCase()
+    );
 
     let preferredModes: ('subway' | 'bus' | 'walk')[] = ['subway', 'bus', 'walk'];
     if (transitModeFilter === 'subway') preferredModes = ['subway', 'walk'];
     if (transitModeFilter === 'bus') preferredModes = ['bus', 'walk'];
 
     onPlanTrip({
-      originName,
-      originStationId,
-      originCoordinates: originCoords,
-      destinationName: destName,
-      destinationStationId: destStationId,
-      destinationCoordinates: destCoords,
+      originName: matchedOrigin?.name || trimmedOrigin,
+      originStationId: originStationId || matchedOrigin?.stationId,
+      originCoordinates:
+        originCoords ||
+        (matchedOrigin ? { latitude: matchedOrigin.latitude, longitude: matchedOrigin.longitude } : undefined),
+      destinationName: matchedDest?.name || trimmedDest,
+      destinationStationId: destStationId || matchedDest?.stationId,
+      destinationCoordinates:
+        destCoords ||
+        (matchedDest ? { latitude: matchedDest.latitude, longitude: matchedDest.longitude } : undefined),
       targetArrivalTime: targetTime,
       mode: planMode,
       safetyBufferMinutes: bufferMinutes,
@@ -126,6 +147,88 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <span className="hidden sm:inline">Refresh Data</span>
         </button>
       </div>
+
+      {/* 0. COMPACT WEATHER & COMMUTE ALERT CARD (Above Next Commute; hidden when no risk) */}
+      {(() => {
+        const visibleWeatherAlerts = (weatherAlerts?.alerts || []).filter(
+          (a) => a.affectedCommutes.length > 0 && (!a.isSimulated || (demoModeEnabled && weatherAlerts?.demoModeEnabled))
+        );
+        if (!weatherAlerts?.hasRelevantRisk || visibleWeatherAlerts.length === 0) {
+          return null;
+        }
+        const topAlert = visibleWeatherAlerts[0];
+        const primaryMatch = topAlert.affectedCommutes[0];
+        const WeatherIcon =
+          topAlert.type === 'SNOW_ADVISORY'
+            ? CloudSnow
+            : topAlert.type === 'HEAVY_RAIN'
+            ? CloudRain
+            : topAlert.type === 'HIGH_WIND'
+            ? Wind
+            : Thermometer;
+
+        return (
+          <section
+            aria-label="Weather commute alert"
+            data-testid="weather-commute-alert"
+            className={`bg-surface rounded-card border shadow-card p-4 smooth-transition ${
+              topAlert.isSimulated
+                ? 'border-amber-200/90 bg-gradient-to-r from-amber-50/50 via-white to-white'
+                : 'border-blue-200/90 bg-gradient-to-r from-blue-50/40 via-white to-white'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="flex items-start gap-3 min-w-0 flex-1">
+                <div
+                  className={`p-2 rounded-lg shrink-0 ${
+                    topAlert.isSimulated
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-blue-50 text-accent'
+                  }`}
+                >
+                  <WeatherIcon className="w-4 h-4" />
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-sm font-bold text-text-primary">{topAlert.title}</h2>
+                    <span className="text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                      {topAlert.severity}
+                    </span>
+                    {topAlert.isSimulated ? (
+                      <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300">
+                        Simulated Demo · Not Real Weather
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-blue-50 text-accent border border-blue-200">
+                        {topAlert.providerLabel}
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    {topAlert.headline} <span className="text-text-secondary">{topAlert.recommendation}</span>
+                  </p>
+
+                  {primaryMatch && (
+                    <div className="text-[11px] text-text-secondary flex items-center gap-2 flex-wrap pt-0.5">
+                      <span className="font-semibold text-text-primary">
+                        {primaryMatch.impactSummary}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                        Suggested +{primaryMatch.recommendedExtraBufferMinutes}m buffer
+                      </span>
+                      {topAlert.temperatureF !== undefined && (
+                        <span>· {topAlert.temperatureF}°F</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* 1. HERO CARD: NEXT COMMUTE */}
       {nextCommute && evaluation ? (
@@ -338,6 +441,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               placeholder="e.g. Work, 350 5th Ave, or Grand Central"
               value={destName}
               savedPlaces={savedPlaces}
+              focusCoordinates={originCoords}
               onChange={(name, id, coords) => {
                 setDestName(name);
                 setDestStationId(id);

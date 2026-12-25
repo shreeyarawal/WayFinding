@@ -288,6 +288,7 @@ export interface TripRequest {
 
 export interface PlaceSearchResult {
   id: string;
+  providerPlaceId?: string;
   name: string;
   address?: string;
   neighborhood?: string;
@@ -299,6 +300,8 @@ export interface PlaceSearchResult {
   longitude: number;
   lines?: string[];
   stationId?: string;
+  distanceFromFocusMeters?: number;
+  confidence?: number;
   matchScore: number;
 }
 
@@ -381,4 +384,52 @@ export interface StationSearchResult {
   lines: string[];
   borough: string;
   matchScore: number;
+}
+
+export type WeatherRiskSeverity = 'ADVISORY' | 'WATCH' | 'WARNING';
+
+export type WeatherAlertType =
+  | 'SNOW_ADVISORY'
+  | 'HEAVY_RAIN'
+  | 'HIGH_WIND'
+  | 'EXTREME_COLD'
+  | 'HEAT_ADVISORY'
+  | 'NWS_ALERT';
+
+export interface WeatherCommuteMatch {
+  commuteId: string;
+  commuteLabel: string;
+  impactSummary: string;
+  affectedModes: ('subway' | 'bus' | 'walk')[];
+  recommendedExtraBufferMinutes: number;
+}
+
+export interface WeatherAlert {
+  id: string;
+  type: WeatherAlertType;
+  severity: WeatherRiskSeverity;
+  title: string;
+  headline: string;
+  recommendation: string;
+  temperatureF?: number;
+  windMph?: number;
+  snowfallInches?: number;
+  source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO';
+  providerLabel: string;
+  isSimulated: boolean;
+  updatedAt: string;
+  affectedCommutes: WeatherCommuteMatch[];
+}
+
+export interface WeatherAlertsResponse {
+  hasRelevantRisk: boolean;
+  alerts: WeatherAlert[];
+  currentConditions?: {
+    temperatureF: number;
+    windMph: number;
+    conditionText: string;
+    updatedAt: string;
+    source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO';
+  };
+  demoModeEnabled: boolean;
 }

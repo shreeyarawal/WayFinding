@@ -53,10 +53,35 @@ interface PhotonFeature {
   };
 }
 
+interface GeoSearchFeature {
+  geometry?: { coordinates?: [number, number] };
+  properties?: {
+    id?: string | number;
+    gid?: string;
+    layer?: string;
+    name?: string;
+    housenumber?: string;
+    street?: string;
+    postalcode?: string;
+    borough?: string;
+    neighbourhood?: string;
+    locality?: string;
+    label?: string;
+    confidence?: number;
+  };
+}
+
+export interface PlaceSearchOptions {
+  focusLat?: number;
+  focusLon?: number;
+  borough?: string;
+}
+
 const NOMINATIM_CACHE_MAX = 500;
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const nominatimCache = new Map<string, { results: NominatimResult[]; timestamp: number }>();
 const photonCache = new Map<string, { results: PlaceSearchResult[]; timestamp: number }>();
+const geoSearchCache = new Map<string, { results: PlaceSearchResult[]; timestamp: number }>();
 const reverseCache = new Map<string, { result: PlaceSearchResult | null; timestamp: number }>();
 let lastNominatimRequestAt = 0;
 
@@ -111,10 +136,30 @@ function classifyOsmPlace(
   if (k === 'shop' || v === 'marketplace' || lowerName.includes('trader joe') || lowerName.includes('whole foods') || lowerName.includes('target')) {
     return { resultType: 'landmark', categoryLabel: 'Shopping', suggestedPlaceType: 'shopping' };
   }
-  if (['tourism', 'amenity', 'leisure', 'historic', 'office', 'building'].includes(k) && !['house', 'residential', 'yes'].includes(v)) {
+  if (['restaurant', 'cafe', 'fast_food', 'bar', 'bakery', 'pub'].includes(v)) {
+    return { resultType: 'landmark', categoryLabel: 'Restaurant / Cafe', suggestedPlaceType: 'other' };
+  }
+  if (['park', 'playground', 'garden', 'dog_park', 'nature_reserve'].includes(v) || lowerName.includes('park')) {
+    return { resultType: 'landmark', categoryLabel: 'Park', suggestedPlaceType: 'other' };
+  }
+  if (['tourism', 'amenity', 'leisure', 'historic', 'office'].includes(k) && !['house', 'residential', 'yes'].includes(v)) {
     return { resultType: 'landmark', categoryLabel: 'Landmark', suggestedPlaceType: 'other' };
   }
   return { resultType: 'address', categoryLabel: 'Street Address', suggestedPlaceType: 'other' };
+}
+
+function titleCaseNycText(input: string): string {
+  const preserveUpper = new Set(['NY', 'NYC', 'USA', 'US', 'JFK', 'LGA', 'EWR', 'MTA', 'CUNY', 'NYU', 'SBS', 'NE', 'NW', 'SE', 'SW']);
+  return input
+    .trim()
+    .split(/\s+/)
+    .map((word) => {
+      const bare = word.replace(/[^A-Za-z]/g, '').toUpperCase();
+      if (preserveUpper.has(bare)) return word.toUpperCase();
+      if (/^\d/.test(word)) return word.toLowerCase();
+      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(' ');
 }
 
 function expandStreetAbbreviations(text: string): string {
@@ -165,32 +210,55 @@ export function buildSearchQueryVariants(rawQuery: string): {
   hyphenated?: string;
   hyphenatedExpanded?: string;
   normalizedHouseDigits?: string;
+  partialHouseToken?: string;
+  streetTokens: string[];
+  isZipQuery: boolean;
   variants: string[];
 } {
   const original = rawQuery.replace(/\s+/g, ' ').trim();
   const expanded = expandStreetAbbreviations(original);
+  const isZipQuery = /^(10|11)\d{3}$/.test(original);
 
   let hyphenated: string | undefined;
   let hyphenatedExpanded: string | undefined;
   let normalizedHouseDigits: string | undefined;
+  let partialHouseToken: string | undefined;
 
-  const existingHyphen = original.match(/^(\d{1,3})-(\d{2,3})\s+(.+)$/);
+  const existingHyphen = original.match(/^(\d{1,3})-(\d{1,3})(?:\s+(.*))?$/);
   if (existingHyphen) {
     normalizedHouseDigits = `${existingHyphen[1]}${existingHyphen[2]}`;
+    partialHouseToken = `${existingHyphen[1]}-${existingHyphen[2]}`;
   } else {
     const unhyphenated = original.match(/^(\d{3,5})(\s+.+)$/);
     if (unhyphenated) {
       const digits = unhyphenated[1];
       const rest = unhyphenated[2].trim();
-      // Queens house numbers place a hyphen before the final two digits (e.g. 9603 -> 96-03)
       const splitIdx = digits.length - 2;
       const prefix = digits.slice(0, splitIdx);
       const suffix = digits.slice(splitIdx);
       normalizedHouseDigits = digits;
+      partialHouseToken = digits;
       hyphenated = `${prefix}-${suffix} ${rest}`;
       hyphenatedExpanded = `${prefix}-${suffix} ${expandStreetAbbreviations(rest)}`;
+    } else {
+      const leadingDigits = original.match(/^(\d{1,5})(?:\s+|$)/);
+      if (leadingDigits && !isZipQuery) {
+        partialHouseToken = leadingDigits[1];
+        if (leadingDigits[1].length >= 3) {
+          normalizedHouseDigits = leadingDigits[1];
+        }
+      }
     }
   }
+
+  const streetPart = expanded
+    .toLowerCase()
+    .replace(/^\d+[-\d]*\s*/, '')
+    .trim();
+  const streetTokens = streetPart
+    .split(/[\s,]+/)
+    .map(t => t.replace(/(st|nd|rd|th)$/i, (m, s) => (/\d/.test(t) ? '' : s)))
+    .filter(t => t.length >= 1);
 
   const seen = new Set<string>();
   const variants: string[] = [];
@@ -209,6 +277,9 @@ export function buildSearchQueryVariants(rawQuery: string): {
     hyphenated,
     hyphenatedExpanded,
     normalizedHouseDigits,
+    partialHouseToken,
+    streetTokens,
+    isZipQuery,
     variants,
   };
 }
@@ -227,33 +298,88 @@ function scoreAddressCandidate(
   candidateHouseNumber: string | undefined,
   candidateStreet: string | undefined,
   candidateName: string,
-  baseScore: number
+  candidateAddress: string,
+  candidateBorough: string,
+  baseScore: number,
+  options?: { hasPostalCode?: boolean; hasNeighborhood?: boolean; confidence?: number; lat?: number; lon?: number },
+  searchOptions?: PlaceSearchOptions
 ): number {
   let score = baseScore;
-  const queryDigits = queryInfo.normalizedHouseDigits;
-  if (queryDigits) {
-    const candDigits = (candidateHouseNumber || '').replace(/\D/g, '');
-    if (candDigits && candDigits === queryDigits) {
-      score += 130; // Exact matching house number (including "96-03" == "9603")
-    } else if (!candidateHouseNumber) {
-      // Penalize un-numbered generic road centroids when user searched a house number
-      score -= 35;
+  const candNumDigits = (candidateHouseNumber || '').replace(/\D/g, '');
+  const candNameFirstDigits = (candidateName.match(/^\d+[-\d]*/) || [''])[0].replace(/\D/g, '');
+  const effectiveCandDigits = candNumDigits || candNameFirstDigits;
+  const candHouseRaw = (candidateHouseNumber || (candidateName.match(/^\d+[-\d]*/) || [''])[0]).toLowerCase();
+
+  // 1. Exact & prefix house-number match
+  if (queryInfo.normalizedHouseDigits) {
+    if (effectiveCandDigits && effectiveCandDigits === queryInfo.normalizedHouseDigits) {
+      score += 160;
+      if (queryInfo.partialHouseToken && candHouseRaw === queryInfo.partialHouseToken.toLowerCase()) {
+        score += 12;
+      }
+    } else if (effectiveCandDigits && effectiveCandDigits.startsWith(queryInfo.normalizedHouseDigits)) {
+      score += 65;
+    } else if (!effectiveCandDigits && queryInfo.streetTokens.length > 0) {
+      // Penalize un-numbered road segments when user searched an explicit building number
+      score -= 40;
+    }
+  } else if (queryInfo.partialHouseToken) {
+    const partialDigits = queryInfo.partialHouseToken.replace(/\D/g, '');
+    if (partialDigits && effectiveCandDigits.startsWith(partialDigits)) {
+      score += 75;
+    } else if (!effectiveCandDigits && candidateName.toLowerCase().startsWith(queryInfo.partialHouseToken.toLowerCase())) {
+      score += 45;
     }
   }
 
-  const expandedStreetTokens = queryInfo.expanded
-    .toLowerCase()
-    .replace(/^\d+[-\d]*\s+/, '')
-    .split(/[\s,]+/)
-    .filter(t => t.length >= 3);
-  const hay = `${candidateName} ${candidateStreet || ''}`.toLowerCase();
-  for (const tok of expandedStreetTokens) {
-    if (hay.includes(tok)) score += 8;
+  // 2. Street-name & multi-token similarity
+  const hay = `${candidateName} ${candidateStreet || ''} ${candidateAddress}`.toLowerCase();
+  let matchedTokenCount = 0;
+  for (const tok of queryInfo.streetTokens) {
+    if (hay.includes(tok)) {
+      matchedTokenCount++;
+      score += tok.length >= 3 ? 22 : 15;
+    }
+  }
+  if (queryInfo.streetTokens.length > 0 && matchedTokenCount === queryInfo.streetTokens.length) {
+    score += 45;
+  } else if (queryInfo.streetTokens.length > 0 && matchedTokenCount === 0 && queryInfo.normalizedHouseDigits) {
+    score -= 25;
   }
 
   if (candidateName.toLowerCase().startsWith(queryInfo.original.toLowerCase())) {
-    score += 20;
+    score += 30;
   }
+
+  // 3. Address completeness
+  if (effectiveCandDigits && candidateStreet) score += 18;
+  if (options?.hasNeighborhood) score += 10;
+  if (options?.hasPostalCode) score += 10;
+
+  // 4. Selected borough or mentioned borough match
+  const qLower = queryInfo.original.toLowerCase();
+  if (qLower.includes(candidateBorough.toLowerCase())) {
+    score += 35;
+  } else if (searchOptions?.borough && searchOptions.borough.toLowerCase() === candidateBorough.toLowerCase()) {
+    score += 30;
+  }
+
+  // 5. Distance proximity from user-selected origin / focus (never assumed GPS)
+  if (
+    searchOptions?.focusLat !== undefined &&
+    searchOptions?.focusLon !== undefined &&
+    options?.lat !== undefined &&
+    options?.lon !== undefined
+  ) {
+    const distKm = haversineMeters(searchOptions.focusLat, searchOptions.focusLon, options.lat, options.lon) / 1000;
+    score += Math.max(0, Math.round(28 - distKm * 1.8));
+  }
+
+  // 6. Provider confidence
+  if (typeof options?.confidence === 'number' && Number.isFinite(options.confidence)) {
+    score += Math.round(Math.min(1, Math.max(0, options.confidence)) * 25);
+  }
+
   return score;
 }
 
@@ -264,15 +390,195 @@ interface RemoteProviderOutput {
 }
 
 /**
- * Queries OpenStreetMap Photon prefix autocomplete for POIs, campuses, airports, and streets.
+ * Queries official NYC Planning Labs GeoSearch (Pelias) for fast partial NYC addresses,
+ * Queens hyphenated/unhyphenated building numbers, neighborhoods, and civic venues.
  */
-export async function geocodeWithPhotonDetailed(query: string): Promise<RemoteProviderOutput> {
+export async function geocodeWithGeoSearchDetailed(
+  query: string,
+  searchOptions?: PlaceSearchOptions
+): Promise<RemoteProviderOutput> {
   const queryInfo = buildSearchQueryVariants(query);
-  if (queryInfo.original.length < 3 || process.env.VITEST) {
+  if (queryInfo.original.length < 2 || queryInfo.isZipQuery || process.env.VITEST) {
     return { results: [], hadError: false };
   }
 
-  const cacheKey = queryInfo.original.toLowerCase();
+  const focusKey =
+    searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined
+      ? `${searchOptions.focusLat.toFixed(2)},${searchOptions.focusLon.toFixed(2)}`
+      : 'none';
+  const cacheKey = `${queryInfo.original.toLowerCase()}|${focusKey}`;
+  const cached = geoSearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
+    return { results: cached.results, hadError: false };
+  }
+
+  const fetchGeoSearch = async (text: string): Promise<{ features: GeoSearchFeature[]; error?: string }> => {
+    const params = new URLSearchParams({
+      text,
+      size: '8',
+    });
+    if (searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined) {
+      params.set('focus.point.lat', String(searchOptions.focusLat));
+      params.set('focus.point.lon', String(searchOptions.focusLon));
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2400);
+    try {
+      const res = await fetch(`https://geosearch.planninglabs.nyc/v2/autocomplete?${params.toString()}`, {
+        headers: { 'User-Agent': 'WayFinding-NYC-Transit/2.0', Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        return { features: [], error: `NYC GeoSearch returned HTTP ${res.status}.` };
+      }
+      const data = (await res.json()) as { features?: GeoSearchFeature[] };
+      return { features: Array.isArray(data.features) ? data.features : [] };
+    } catch (err: any) {
+      clearTimeout(timer);
+      return {
+        features: [],
+        error: err?.name === 'AbortError' ? 'NYC GeoSearch request timed out.' : 'Unable to reach NYC GeoSearch.',
+      };
+    }
+  };
+
+  try {
+    const primaryQuery = queryInfo.hyphenatedExpanded || queryInfo.expanded;
+    const queries = [queryInfo.original];
+    if (primaryQuery.toLowerCase() !== queryInfo.original.toLowerCase()) {
+      queries.push(primaryQuery);
+    }
+
+    const responses = await Promise.all(queries.map(q => fetchGeoSearch(q)));
+    const combined = responses.flatMap(r => r.features);
+    const anyErr = responses.find(r => r.error)?.error;
+
+    const results: PlaceSearchResult[] = [];
+    for (let i = 0; i < combined.length; i++) {
+      const feat = combined[i];
+      const coords = feat.geometry?.coordinates;
+      const lon = coords?.[0];
+      const lat = coords?.[1];
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      if (lat! < 40.48 || lat! > 40.93 || lon! < -74.27 || lon! > -73.68) continue;
+
+      const p = feat.properties || {};
+      const borough = p.borough || inferBorough(p.label || '');
+      const neighborhood = p.neighbourhood || p.locality || borough;
+      const rawStreet = p.street ? titleCaseNycText(p.street) : undefined;
+      const rawHouse = p.housenumber?.trim();
+
+      // Format readable building name preserving hyphenation when user typed hyphen or GeoSearch provided one
+      let displayHouse = rawHouse;
+      if (
+        rawHouse &&
+        borough === 'Queens' &&
+        queryInfo.hyphenatedExpanded &&
+        rawHouse.replace(/\D/g, '') === queryInfo.normalizedHouseDigits
+      ) {
+        const prefixHyphen = queryInfo.hyphenatedExpanded.split(/\s+/)[0];
+        if (prefixHyphen.includes('-')) displayHouse = prefixHyphen;
+      }
+
+      const rawName = p.name ? titleCaseNycText(p.name) : '';
+      const formattedStreetLine =
+        displayHouse && rawStreet ? `${displayHouse} ${rawStreet}` : rawName;
+      const name =
+        rawHouse && rawName.startsWith(rawHouse)
+          ? formattedStreetLine
+          : rawName || formattedStreetLine || queryInfo.original;
+
+      const addrParts: string[] = [];
+      if (formattedStreetLine && formattedStreetLine.toLowerCase() !== name.toLowerCase()) {
+        addrParts.push(formattedStreetLine);
+      } else if (formattedStreetLine) {
+        addrParts.push(formattedStreetLine);
+      }
+      if (neighborhood && !addrParts.some(a => a.toLowerCase() === neighborhood.toLowerCase())) {
+        addrParts.push(neighborhood);
+      }
+      if (!addrParts.some(a => a.toLowerCase().includes(borough.toLowerCase()))) {
+        addrParts.push(borough);
+      }
+      addrParts.push(p.postalcode ? `NY ${p.postalcode}` : 'New York, NY');
+
+      const cls = classifyOsmPlace(p.layer === 'venue' ? 'amenity' : undefined, p.layer, name);
+      const nearest = findNearestSubwayStation(lat!, lon!);
+      const addressStr = `${addrParts.join(', ')} · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`;
+      const score = scoreAddressCandidate(
+        queryInfo,
+        rawHouse,
+        rawStreet,
+        name,
+        addressStr,
+        borough,
+        215,
+        {
+          hasPostalCode: Boolean(p.postalcode),
+          hasNeighborhood: Boolean(p.neighbourhood),
+          confidence: p.confidence,
+          lat: lat!,
+          lon: lon!,
+        },
+        searchOptions
+      );
+
+      results.push({
+        id: `geosearch_${p.id || i}_${lat!.toFixed(5)}_${lon!.toFixed(5)}`,
+        providerPlaceId: p.gid || (p.id !== undefined ? String(p.id) : undefined),
+        name,
+        address: addressStr,
+        neighborhood,
+        categoryLabel: rawHouse ? 'Street Address' : cls.categoryLabel,
+        suggestedPlaceType: rawHouse ? 'other' : cls.suggestedPlaceType,
+        type: rawHouse ? 'address' : cls.resultType,
+        borough,
+        latitude: lat!,
+        longitude: lon!,
+        confidence: p.confidence,
+        ...(searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined
+          ? { distanceFromFocusMeters: Math.round(haversineMeters(searchOptions.focusLat, searchOptions.focusLon, lat!, lon!)) }
+          : {}),
+        matchScore: score,
+      });
+    }
+
+    if (results.length > 0 || !anyErr) {
+      setCacheLRU(geoSearchCache, cacheKey, { results, timestamp: Date.now() }, NOMINATIM_CACHE_MAX);
+    }
+    return {
+      results,
+      hadError: results.length === 0 && Boolean(anyErr),
+      errorMessage: anyErr,
+    };
+  } catch (err: any) {
+    return {
+      results: [],
+      hadError: true,
+      errorMessage: err?.message || 'NYC GeoSearch failed.',
+    };
+  }
+}
+
+/**
+ * Queries OpenStreetMap Photon prefix autocomplete for POIs, campuses, airports, businesses, and streets.
+ */
+export async function geocodeWithPhotonDetailed(
+  query: string,
+  searchOptions?: PlaceSearchOptions
+): Promise<RemoteProviderOutput> {
+  const queryInfo = buildSearchQueryVariants(query);
+  if (queryInfo.original.length < 2 || process.env.VITEST) {
+    return { results: [], hadError: false };
+  }
+
+  const focusKey =
+    searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined
+      ? `${searchOptions.focusLat.toFixed(2)},${searchOptions.focusLon.toFixed(2)}`
+      : 'none';
+  const cacheKey = `${queryInfo.original.toLowerCase()}|${focusKey}`;
   const cached = photonCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
     return { results: cached.results, hadError: false };
@@ -283,18 +589,20 @@ export async function geocodeWithPhotonDetailed(query: string): Promise<RemotePr
   const fetchPhoton = async (qStr: string, extraTags: string[] = []): Promise<PhotonFeature[]> => {
     const params = new URLSearchParams({
       q: qStr,
-      lat: '40.75',
-      lon: '-73.98',
       bbox: '-74.26,40.49,-73.70,40.92',
       limit: extraTags.length > 0 ? '5' : '8',
       lang: 'en',
     });
+    if (searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined) {
+      params.set('lat', String(searchOptions.focusLat));
+      params.set('lon', String(searchOptions.focusLon));
+    }
     for (const tag of extraTags) {
       params.append('osm_tag', tag);
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 1400);
     try {
       const res = await fetch(`https://photon.komoot.io/api?${params.toString()}`, {
         headers: { 'User-Agent': 'WayFinding-NYC-Transit/2.0', Accept: 'application/json' },
@@ -327,19 +635,6 @@ export async function geocodeWithPhotonDetailed(query: string): Promise<RemotePr
       requests.push(fetchPhoton(queryInfo.expanded));
     }
 
-    // Only fetch POI venue tags when query doesn't look like a numbered house address
-    if (!queryInfo.normalizedHouseDigits) {
-      requests.push(
-        fetchPhoton(queryInfo.original, [
-          'amenity:college',
-          'amenity:university',
-          'amenity:hospital',
-          'aeroway:aerodrome',
-          'leisure:fitness_centre',
-        ])
-      );
-    }
-
     const featureBatches = await Promise.all(requests);
     const combined = featureBatches.flat();
     const results: PlaceSearchResult[] = [];
@@ -368,12 +663,29 @@ export async function geocodeWithPhotonDetailed(query: string): Promise<RemotePr
 
       const cls = classifyOsmPlace(p.osm_key, p.osm_value, name);
       const nearest = findNearestSubwayStation(lat, lon);
-      const computedScore = scoreAddressCandidate(queryInfo, p.housenumber, p.street, name, 200);
+      const addressStr = `${addrParts.join(', ')} · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`;
+      const computedScore = scoreAddressCandidate(
+        queryInfo,
+        p.housenumber,
+        p.street,
+        name,
+        addressStr,
+        borough,
+        205,
+        {
+          hasPostalCode: Boolean(p.postcode),
+          hasNeighborhood: Boolean(p.district || p.locality),
+          lat,
+          lon,
+        },
+        searchOptions
+      );
 
       results.push({
         id: `photon_${p.osm_id || i}_${lat.toFixed(5)}_${lon.toFixed(5)}`,
+        providerPlaceId: p.osm_id !== undefined ? `osm:${p.osm_id}` : undefined,
         name,
-        address: `${addrParts.join(', ')} · ~${nearest.walkMinutes}m walk to ${nearest.station.name}`,
+        address: addressStr,
         neighborhood,
         categoryLabel: cls.categoryLabel,
         suggestedPlaceType: cls.suggestedPlaceType,
@@ -381,6 +693,9 @@ export async function geocodeWithPhotonDetailed(query: string): Promise<RemotePr
         borough,
         latitude: lat,
         longitude: lon,
+        ...(searchOptions?.focusLat !== undefined && searchOptions?.focusLon !== undefined
+          ? { distanceFromFocusMeters: Math.round(haversineMeters(searchOptions.focusLat, searchOptions.focusLon, lat, lon)) }
+          : {}),
         matchScore: computedScore,
       });
     }
@@ -461,7 +776,8 @@ export async function geocodeWithNominatimDetailed(query: string): Promise<Remot
         return { raw: [], error: `Location provider returned HTTP ${response.status}.` };
       }
 
-      const data = (await response.json()) as NominatimResult[];
+      const rawJson = await response.json();
+      const data = (Array.isArray(rawJson) ? rawJson : []) as NominatimResult[];
       setCacheLRU(nominatimCache, cacheKey, { results: data, timestamp: Date.now() }, NOMINATIM_CACHE_MAX);
       return { raw: data };
     } catch (err: any) {
@@ -638,11 +954,26 @@ function nominatimResultsToPlaces(
     const cls = classifyOsmPlace(item.class, item.type, name);
     const neighborhood = addr?.neighbourhood || addr?.suburb || borough;
     const matchScore = queryInfo
-      ? scoreAddressCandidate(queryInfo, addr?.house_number, addr?.road, name, 195)
+      ? scoreAddressCandidate(
+          queryInfo,
+          addr?.house_number,
+          addr?.road,
+          name,
+          addressLine,
+          borough,
+          195,
+          {
+            hasPostalCode: Boolean(addr?.postcode),
+            hasNeighborhood: Boolean(addr?.neighbourhood || addr?.suburb),
+            lat,
+            lon,
+          }
+        )
       : 150;
 
     results.push({
       id: `nominatim_${item.place_id}`,
+      providerPlaceId: `nominatim:${item.place_id}`,
       name,
       address: `${addressLine}${walkInfo}`,
       neighborhood,
@@ -1118,6 +1449,15 @@ export const NYC_CURATED_PLACES: NYCLocation[] = [
 
   // --- UNIVERSITIES & CAMPUSES ---
   {
+    id: "loc_laguardia_cc",
+    name: "LaGuardia Community College (CUNY)",
+    address: "31-10 Thomson Ave, Long Island City, Queens, NY 11101",
+    type: "landmark",
+    borough: "Queens",
+    latitude: 40.744153,
+    longitude: -73.937934,
+  },
+  {
     id: "loc_columbia",
     name: "Columbia University Morningside Campus",
     address: "116th St & Broadway, New York, NY 10027",
@@ -1503,7 +1843,8 @@ export function geocodeNYCAddress(input: string): { latitude: number; longitude:
 export async function searchAllPlacesDetailed(
   query: string,
   savedPlaces: SavedPlace[] = [],
-  limit: number = 10
+  limit: number = 8,
+  searchOptions?: PlaceSearchOptions
 ): Promise<PlaceSearchResponse> {
   const queryInfo = buildSearchQueryVariants(query);
   const trimmed = queryInfo.original.toLowerCase();
@@ -1522,14 +1863,15 @@ export async function searchAllPlacesDetailed(
       (hyphenatedLower ? spAddr.includes(hyphenatedLower) : false);
 
     if (!trimmed || matchName || matchAddress) {
-      let score = 250;
-      if (spName === trimmed) score = 360;
-      else if (sp.type === 'home' && (trimmed === 'home' || trimmed === 'h')) score = 350;
-      else if (sp.type === 'work' && (trimmed === 'work' || trimmed === 'w')) score = 350;
+      let score = 280;
+      if (spName === trimmed) score = 420;
+      else if (sp.type === 'home' && (trimmed === 'home' || trimmed === 'h')) score = 400;
+      else if (sp.type === 'work' && (trimmed === 'work' || trimmed === 'w')) score = 400;
 
       const meta = getPlaceCategoryMeta(sp.type, sp.name);
       results.push({
         id: sp.id,
+        providerPlaceId: sp.id,
         name: sp.name,
         address: sp.address || 'Saved Location',
         neighborhood: sp.neighborhood || sp.borough || 'NYC',
@@ -1551,6 +1893,7 @@ export async function searchAllPlacesDetailed(
       const cls = classifyOsmPlace('amenity', loc.name, loc.name);
       results.push({
         id: loc.id,
+        providerPlaceId: loc.id,
         name: loc.name,
         address: loc.address,
         neighborhood: loc.borough,
@@ -1566,7 +1909,7 @@ export async function searchAllPlacesDetailed(
     return { results: results.slice(0, limit) };
   }
 
-  // 2. Curated NYC Neighborhoods, Colleges & Major Hubs (small curated list, bounded)
+  // 2. Curated NYC Neighborhoods, Colleges, Parks, Hospitals & Landmarks
   for (const loc of NYC_CURATED_PLACES) {
     const locName = loc.name.toLowerCase();
     const locAddr = loc.address ? loc.address.toLowerCase() : '';
@@ -1577,13 +1920,27 @@ export async function searchAllPlacesDetailed(
       (hyphenatedLower ? locAddr.includes(hyphenatedLower) : false);
 
     if (matchName || matchAddress) {
-      let score = 125;
-      if (locName.startsWith(trimmed) || locName.startsWith(expandedLower)) score += 65;
-      if (locName === trimmed) score += 85;
+      const score = scoreAddressCandidate(
+        queryInfo,
+        undefined,
+        loc.address,
+        loc.name,
+        loc.address || loc.borough,
+        loc.borough,
+        locName.startsWith(trimmed) ? 235 : 175,
+        {
+          hasPostalCode: true,
+          hasNeighborhood: true,
+          lat: loc.latitude,
+          lon: loc.longitude,
+        },
+        searchOptions
+      );
 
       const cls = classifyOsmPlace('amenity', loc.name, loc.name);
       results.push({
         id: loc.id,
+        providerPlaceId: loc.id,
         name: loc.name,
         address: loc.address,
         neighborhood: loc.borough,
@@ -1598,13 +1955,16 @@ export async function searchAllPlacesDetailed(
     }
   }
 
-  // 3. Subway Stations via O(p + k) Prefix Trie (no full O(N) scan)
+  // 3. Subway Stations via O(p + k) Prefix Trie
   const stationMatches = stationTrie.search(trimmed, 6);
   for (const sm of stationMatches) {
     const st = stationTrie.getStationById(sm.id);
     if (!st) continue;
+    const stLower = st.name.toLowerCase();
+    const startsWithQuery = stLower.startsWith(trimmed) ? 35 : 0;
     results.push({
       id: st.id,
+      providerPlaceId: st.gtfsStopId,
       name: st.name,
       address: `${st.borough}, NY (${st.lines.join(', ')} Trains)${st.accessible ? ' · ADA' : ''}`,
       neighborhood: st.borough,
@@ -1616,15 +1976,16 @@ export async function searchAllPlacesDetailed(
       longitude: st.longitude,
       lines: st.lines,
       stationId: st.id,
-      matchScore: sm.matchScore + 65,
+      matchScore: sm.matchScore + 225 + startsWithQuery,
     });
   }
 
-  // 4. Bus Stops via O(k) Token/Route Index (no full O(N) scan of 13,161 stops)
+  // 4. Bus Stops via O(k) Token/Route Index
   const busMatches = searchBusStopsIndexed(trimmed, 4);
   for (const busStop of busMatches) {
     results.push({
       id: busStop.id,
+      providerPlaceId: busStop.id,
       name: `${busStop.name} (${busStop.busLines.slice(0, 3).join(', ')})`,
       address: `Bus Stop · ${busStop.borough}`,
       neighborhood: busStop.borough,
@@ -1635,38 +1996,54 @@ export async function searchAllPlacesDetailed(
       latitude: busStop.latitude,
       longitude: busStop.longitude,
       lines: busStop.busLines,
-      matchScore: 115,
+      matchScore: 130,
     });
   }
 
-  // 5. Real Geocoding via OpenStreetMap Photon + Nominatim
+  // 5. Real Partial-Address + POI Autocomplete (>= 2 chars)
+  // Parallel: NYC Planning Labs GeoSearch (exact NYC buildings, Queens hyphenated/unhyphenated)
+  // + OSM Photon (restaurants, businesses, parks, colleges, airports)
   let remoteMatched = false;
   let providerError: string | undefined;
 
-  if (trimmed.length >= 3 && !process.env.VITEST) {
+  if (trimmed.length >= 2 && !process.env.VITEST) {
     try {
-      const [photonOut, nominatimOut] = await Promise.all([
-        geocodeWithPhotonDetailed(query),
-        geocodeWithNominatimDetailed(query),
+      const [geoOut, photonOut] = await Promise.all([
+        geocodeWithGeoSearchDetailed(query, searchOptions),
+        geocodeWithPhotonDetailed(query, searchOptions),
       ]);
 
-      for (let i = 0; i < photonOut.results.length; i++) {
+      for (const gr of geoOut.results) {
         remoteMatched = true;
-        const pr = photonOut.results[i];
-        pr.matchScore = Math.max(pr.matchScore, 210 - i * 3);
+        results.push(gr);
+      }
+
+      for (const pr of photonOut.results) {
+        remoteMatched = true;
         results.push(pr);
       }
 
-      for (let i = 0; i < nominatimOut.results.length; i++) {
-        remoteMatched = true;
-        const nr = nominatimOut.results[i];
-        nr.matchScore = Math.max(nr.matchScore, 200 - i * 3);
-        results.push(nr);
-      }
+      // Fallback to Nominatim on ZIP codes or full multi-character queries when GeoSearch & Photon returned nothing
+      const shouldFallbackNominatim =
+        queryInfo.isZipQuery || (!remoteMatched && queryInfo.original.length >= 4);
 
-      if (!remoteMatched && photonOut.hadError && nominatimOut.hadError) {
+      if (shouldFallbackNominatim) {
+        const nominatimQuery = queryInfo.isZipQuery ? `${queryInfo.original}, New York, NY` : query;
+        const nominatimOut = await geocodeWithNominatimDetailed(nominatimQuery);
+        for (const nr of nominatimOut.results) {
+          remoteMatched = true;
+          results.push(nr);
+        }
+        if (!remoteMatched && geoOut.hadError && photonOut.hadError && nominatimOut.hadError) {
+          providerError =
+            geoOut.errorMessage ||
+            photonOut.errorMessage ||
+            nominatimOut.errorMessage ||
+            'Location search provider is temporarily unavailable.';
+        }
+      } else if (!remoteMatched && geoOut.hadError && photonOut.hadError) {
         providerError =
-          nominatimOut.errorMessage ||
+          geoOut.errorMessage ||
           photonOut.errorMessage ||
           'Location search provider is temporarily unavailable.';
       }
@@ -1698,19 +2075,20 @@ export async function searchAllPlacesDetailed(
     }
   }
 
-  // Deduplicate by normalized name + coordinates
+  // Rank highest-scored results first, then deduplicate keeping best-ranked match per location
+  results.sort((a, b) => b.matchScore - a.matchScore);
+
   const seen = new Set<string>();
   const uniqueResults: PlaceSearchResult[] = [];
 
   for (const r of results) {
-    const key = `${r.type}_${r.name.toLowerCase()}_${r.latitude.toFixed(4)}_${r.longitude.toFixed(4)}`;
+    const key = `${r.type}_${r.name.toLowerCase().replace(/[^a-z0-9]/g, '')}_${r.latitude.toFixed(3)}_${r.longitude.toFixed(3)}`;
     if (!seen.has(key)) {
       seen.add(key);
       uniqueResults.push(r);
     }
   }
 
-  uniqueResults.sort((a, b) => b.matchScore - a.matchScore);
   return {
     results: uniqueResults.slice(0, limit),
     ...(providerError ? { providerError } : {}),
@@ -1718,15 +2096,16 @@ export async function searchAllPlacesDetailed(
 }
 
 /**
- * Searches across Saved Places, OpenStreetMap Nominatim/Photon addresses & POIs,
+ * Searches across Saved Places, NYC GeoSearch, OpenStreetMap Photon/Nominatim,
  * NYC Neighborhoods/Landmarks, StationTrie (O(p + k)), and BusStopSearchIndex (O(k)).
  */
 export async function searchAllPlaces(
   query: string,
   savedPlaces: SavedPlace[] = [],
-  limit: number = 10
+  limit: number = 8,
+  searchOptions?: PlaceSearchOptions
 ): Promise<PlaceSearchResult[]> {
-  const { results } = await searchAllPlacesDetailed(query, savedPlaces, limit);
+  const { results } = await searchAllPlacesDetailed(query, savedPlaces, limit, searchOptions);
   return results;
 }
 

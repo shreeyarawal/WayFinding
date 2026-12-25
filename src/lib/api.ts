@@ -12,7 +12,8 @@ import {
   FeedStatus, 
   NotificationLog,
   NearbyTransitCandidate,
-  TripPlanDetailedResponse
+  TripPlanDetailedResponse,
+  WeatherAlertsResponse
 } from '@shared/types.js';
 
 const API_BASE = '/api';
@@ -99,11 +100,23 @@ export const api = {
   // Places & Unified Geocoder (Home, Work, Addresses, Landmarks, Stations, Buses)
   searchPlacesDetailed: async (
     query: string,
-    limit: number = 10,
-    signal?: AbortSignal
+    limit: number = 8,
+    signal?: AbortSignal,
+    options?: { focusLat?: number; focusLon?: number; borough?: string }
   ): Promise<PlaceSearchResponse> => {
+    const params = new URLSearchParams({
+      q: query,
+      limit: String(limit),
+    });
+    if (options?.focusLat !== undefined && options?.focusLon !== undefined) {
+      params.set('focusLat', String(options.focusLat));
+      params.set('focusLon', String(options.focusLon));
+    }
+    if (options?.borough) {
+      params.set('borough', options.borough);
+    }
     const data = await requestJson<PlaceSearchResponse>(
-      `${API_BASE}/places/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+      `${API_BASE}/places/search?${params.toString()}`,
       { signal },
       'Failed to search places'
     );
@@ -115,11 +128,23 @@ export const api = {
 
   searchPlaces: async (
     query: string,
-    limit: number = 10,
-    signal?: AbortSignal
+    limit: number = 8,
+    signal?: AbortSignal,
+    options?: { focusLat?: number; focusLon?: number; borough?: string }
   ): Promise<PlaceSearchResult[]> => {
+    const params = new URLSearchParams({
+      q: query,
+      limit: String(limit),
+    });
+    if (options?.focusLat !== undefined && options?.focusLon !== undefined) {
+      params.set('focusLat', String(options.focusLat));
+      params.set('focusLon', String(options.focusLon));
+    }
+    if (options?.borough) {
+      params.set('borough', options.borough);
+    }
     const data = await requestJson<PlaceSearchResponse>(
-      `${API_BASE}/places/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+      `${API_BASE}/places/search?${params.toString()}`,
       { signal },
       'Failed to search places'
     );
@@ -431,6 +456,35 @@ export const api = {
       `${API_BASE}/simulate/resolve`,
       { method: 'POST' },
       'Failed to resolve disruption'
+    );
+  },
+
+  // Weather & Commute Alerts
+  getWeatherAlerts: async (): Promise<WeatherAlertsResponse> => {
+    return await requestJson<WeatherAlertsResponse>(
+      `${API_BASE}/weather`,
+      undefined,
+      'Failed to fetch weather conditions'
+    );
+  },
+
+  simulateSnowAdvisory: async (): Promise<{ success: boolean; weather: WeatherAlertsResponse }> => {
+    return await requestJson<{ success: boolean; weather: WeatherAlertsResponse }>(
+      `${API_BASE}/simulate/weather`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'SNOW_ADVISORY' }),
+      },
+      'Failed to simulate weather advisory'
+    );
+  },
+
+  clearSimulatedWeather: async (): Promise<void> => {
+    await requestJson(
+      `${API_BASE}/simulate/weather/resolve`,
+      { method: 'POST' },
+      'Failed to clear simulated weather'
     );
   },
 };
