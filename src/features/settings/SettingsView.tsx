@@ -434,6 +434,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="w-4 h-4 text-accent rounded border-slate-300 focus:ring-accent"
             />
           </label>
+
+          {/* Quiet Hours for noncritical alerts */}
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <label className="flex items-center justify-between cursor-pointer">
+              <div>
+                <div className="text-xs font-semibold text-text-primary">Quiet Hours (Noncritical Alerts)</div>
+                <div className="text-[11px] text-text-secondary">
+                  Suppresses routine leave-by or advisory alerts overnight; critical route disruptions still notify
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings?.quietHoursEnabled ?? false}
+                onChange={(e) => onUpdateSettings({ quietHoursEnabled: e.target.checked })}
+                className="w-4 h-4 text-accent rounded border-slate-300 focus:ring-accent"
+              />
+            </label>
+
+            {settings?.quietHoursEnabled && (
+              <div className="flex items-center gap-3 text-xs pt-1">
+                <label className="flex items-center gap-1.5 text-text-secondary">
+                  <span>From</span>
+                  <input
+                    type="time"
+                    value={settings?.quietHoursStart ?? '22:00'}
+                    onChange={(e) => onUpdateSettings({ quietHoursStart: e.target.value })}
+                    className="px-2 py-1 border border-slate-200 rounded bg-white text-text-primary font-medium"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-text-secondary">
+                  <span>Until</span>
+                  <input
+                    type="time"
+                    value={settings?.quietHoursEnd ?? '06:30'}
+                    onChange={(e) => onUpdateSettings({ quietHoursEnd: e.target.value })}
+                    className="px-2 py-1 border border-slate-200 rounded bg-white text-text-primary font-medium"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
         </div>
       </section>
 

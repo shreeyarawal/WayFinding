@@ -12,6 +12,9 @@ export interface UserSettings {
   highContrast: boolean;
   reducedMotion: boolean;
   pushEnabled: boolean;
+  quietHoursEnabled?: boolean;
+  quietHoursStart?: string; // HH:mm in America/New_York
+  quietHoursEnd?: string;   // HH:mm in America/New_York
   demoMode: boolean;
 }
 
@@ -20,6 +23,8 @@ interface PersistedState {
   places: SavedPlace[];
   commutes: SavedCommute[];
   settings: Array<[string, UserSettings]>;
+  notifications?: NotificationLog[];
+  pushSubscriptions?: PushSubscriptionRecord[];
 }
 
 export class MemoryAndFileStore {
@@ -80,6 +85,18 @@ export class MemoryAndFileStore {
         }
       }
 
+      if (Array.isArray(raw.notifications)) {
+        for (const n of raw.notifications) {
+          if (n?.id) this.notifications.set(n.id, n);
+        }
+      }
+
+      if (Array.isArray(raw.pushSubscriptions)) {
+        for (const sub of raw.pushSubscriptions) {
+          if (sub?.endpoint) this.pushSubscriptions.set(sub.endpoint, sub);
+        }
+      }
+
       if (migrated) {
         this.saveToDisk();
       }
@@ -91,11 +108,16 @@ export class MemoryAndFileStore {
   private saveToDisk(): void {
     if (!this.persistToFile) return;
     try {
+      const sortedNotifs = Array.from(this.notifications.values())
+        .sort((a, b) => new Date(b.sentAt).getTime() - new Date(a.sentAt).getTime())
+        .slice(0, 100);
       const payload: PersistedState = {
-        version: 2,
+        version: 3,
         places: Array.from(this.places.values()),
         commutes: Array.from(this.commutes.values()),
         settings: Array.from(this.settings.entries()),
+        notifications: sortedNotifs,
+        pushSubscriptions: Array.from(this.pushSubscriptions.values()),
       };
       const file = this.getStateFilePath();
       const tmp = `${file}.tmp`;
@@ -104,6 +126,37 @@ export class MemoryAndFileStore {
     } catch {
       // Safe fallback in read-only test sandboxes
     }
+  }
+
+  public getPersistenceInfo(): {
+    mode: 'local_disk' | 'ephemeral_tmp' | 'memory_only';
+    isDurable: boolean;
+    storagePath: string;
+    note: string;
+  } {
+    const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+    if (!this.persistToFile) {
+      return {
+        mode: 'memory_only',
+        isDurable: false,
+        storagePath: this.storagePath,
+        note: 'Running in isolated test memory mode.',
+      };
+    }
+    if (isVercel) {
+      return {
+        mode: 'ephemeral_tmp',
+        isDurable: false,
+        storagePath: this.storagePath,
+        note: 'Vercel serverless environment uses /tmp storage; configure a durable external database (e.g. Postgres or Redis) for permanent cloud persistence.',
+      };
+    }
+    return {
+      mode: 'local_disk',
+      isDurable: true,
+      storagePath: this.storagePath,
+      note: 'Persisted atomically to local JSON storage on disk.',
+    };
   }
 
   private initStorage(): void {
@@ -280,12 +333,14 @@ export class MemoryAndFileStore {
 
   public saveNotification(notification: NotificationLog): void {
     this.notifications.set(notification.id, notification);
+    this.saveToDisk();
   }
 
   public markNotificationRead(id: string, userId: string): boolean {
     const notif = this.notifications.get(id);
     if (notif && notif.userId === userId) {
       notif.read = true;
+      this.saveToDisk();
       return true;
     }
     return false;
@@ -294,6 +349,7 @@ export class MemoryAndFileStore {
   // --- Push Subscriptions ---
   public savePushSubscription(sub: PushSubscriptionRecord): void {
     this.pushSubscriptions.set(sub.endpoint, sub);
+    this.saveToDisk();
   }
 
   public getPushSubscriptions(userId: string): PushSubscriptionRecord[] {
@@ -312,6 +368,9 @@ export class MemoryAndFileStore {
         highContrast: false,
         reducedMotion: false,
         pushEnabled: true,
+        quietHoursEnabled: false,
+        quietHoursStart: '22:00',
+        quietHoursEnd: '06:30',
         demoMode: Boolean(process.env.VITEST),
       };
       this.settings.set(userId, userSettings);

@@ -15,6 +15,7 @@ import { NYC_TRANSIT_LINES } from '../../shared/transitLines.js';
 import { NYC_SUBWAY_DATASET, subwaySpatialIndex } from '../transit/stations.js';
 import { StationTrie, stationTrie } from '../transit/autocomplete.js';
 import { mtaFeedClient } from '../transit/feedClient.js';
+import { busFeedClient, normalizeBusRouteId } from '../transit/busFeedClient.js';
 import { recurrenceEngine } from '../schedules/recurrence.js';
 import {
   busRouteMap,
@@ -93,8 +94,8 @@ export class TransitRouter {
       throw new Error('Origin and destination stations are the same.');
     }
 
-    // 2. Fetch live/cached MTA alerts
-    const alerts = await mtaFeedClient.getServiceAlerts();
+    // 2. Fetch live/cached official MTA subway & bus alerts
+    const alerts = await mtaFeedClient.getServiceAlerts('ALL');
     const disruptedLines = new Set<string>();
     const suspendedLines = new Set<string>();
     for (const a of alerts) {
@@ -307,7 +308,7 @@ export class TransitRouter {
       }
     }
 
-    // 5C. Direct Bus Routes (345 official MTA bus routes)
+    // 3.C Direct Bus Routes (345 official MTA bus routes + live GTFS-RT)
     if (preferredModes.includes('bus')) {
       const busOptions = await this.findDirectBusOptions(
         originPoint,
@@ -317,7 +318,8 @@ export class TransitRouter {
         targetArrivalDate,
         request.mode,
         bufferMinutes,
-        skipNetworkWalk
+        skipNetworkWalk,
+        alerts
       );
       candidateRoutes.push(...busOptions);
     }
@@ -497,7 +499,11 @@ export class TransitRouter {
 
     // 3. Platform wait for first train (Live GTFS-RT if available, else Scheduled headway/2)
     const firstLine = sol.segments[0].routeId;
-    const waitEst = await mtaFeedClient.getWaitEstimateForLine(boardingStation.id, firstLine);
+    const waitEst = await mtaFeedClient.getWaitEstimateForLine(
+      boardingStation.id,
+      firstLine,
+      sol.segments[0].directionId
+    );
     let waitingMinutes = waitEst.waitMinutes;
 
     const legs: LegStep[] = [];
@@ -597,6 +603,8 @@ export class TransitRouter {
         accessible: fromSt.accessible && toSt.accessible,
         disrupted: segDisrupted,
         disruptionReason,
+        feedTimestamp: i === 0 ? waitEst.feedTimestamp : undefined,
+        statusLabel: i === 0 ? waitEst.statusLabel : 'Scheduled',
         source: i === 0 ? waitEst.source : 'SCHEDULED',
       });
 
@@ -605,7 +613,12 @@ export class TransitRouter {
         const xf = sol.transfers[i];
         const nextLine = sol.segments[i + 1].routeId;
         const xfWalkMin = Math.max(2, Math.round(xf.walkSeconds / 60));
-        const nextWaitMin = Math.max(2, Math.round(subwayGraph.getRouteHeadwaySeconds(nextLine) / 120));
+        const nextWaitEst = await mtaFeedClient.getWaitEstimateForLine(
+          xf.toStationId || xf.stationId,
+          nextLine,
+          sol.segments[i + 1].directionId
+        );
+        const nextWaitMin = nextWaitEst.waitMinutes;
         const xfTotal = xfWalkMin + nextWaitMin;
 
         transferWalkOnlyMinutes += xfWalkMin;
@@ -763,9 +776,19 @@ export class TransitRouter {
       scheduleSourceNote:
         waitEst.source === 'OFFICIAL_LIVE'
           ? 'Live MTA GTFS-RT arrival + static GTFS segment schedule'
+          : waitEst.statusLabel === 'Data Delayed'
+          ? 'MTA GTFS-RT feed delayed (>2 min old); using cautious estimate'
           : 'Static MTA GTFS schedule (live train countdown unavailable)',
       dataSource: combinedDataSource,
-      freshnessTimestamp: new Date().toISOString(),
+      statusLabel: waitEst.statusLabel,
+      transitOperationStatus: isDisrupted
+        ? uniqueAlerts.some(a => a.effect === 'NO_SERVICE')
+          ? 'SUSPENDED'
+          : uniqueAlerts.some(a => a.effect === 'SIGNIFICANT_DELAYS')
+          ? 'DELAYED'
+          : 'SERVICE_CHANGE'
+        : 'ON_TRACK',
+      freshnessTimestamp: waitEst.feedTimestamp || new Date().toISOString(),
       activeAlerts: uniqueAlerts,
     };
   }
@@ -781,7 +804,8 @@ export class TransitRouter {
     targetArrivalDate: Date,
     mode: 'arrive_by' | 'leave_now',
     bufferMinutes: number,
-    skipNetworkWalk: boolean
+    skipNetworkWalk: boolean,
+    alerts: ServiceAlert[] = []
   ): Promise<RouteOption[]> {
     const results: RouteOption[] = [];
     // Expand raw nearby stops slightly (up to 16 stops within 750m) to intersect shared lines accurately
@@ -802,14 +826,17 @@ export class TransitRouter {
 
           // Match valid ordered direction ("0" or "1")
           let matchedPattern: Array<[string, number]> | null = null;
+          let matchedDirId: number | undefined = undefined;
           let oIdx = -1;
           let dIdx = -1;
 
-          for (const pat of Object.values(busLine.directions)) {
+          for (const [dirKey, pat] of Object.entries(busLine.directions)) {
             const oi = pat.findIndex(([sid]) => sid === o.stop.id);
             const di = pat.findIndex(([sid]) => sid === d.stop.id);
             if (oi !== -1 && di !== -1 && oi < di) {
               matchedPattern = pat;
+              const parsedDir = parseInt(dirKey, 10);
+              matchedDirId = Number.isFinite(parsedDir) ? parsedDir : undefined;
               oIdx = oi;
               dIdx = di;
               break;
@@ -820,7 +847,7 @@ export class TransitRouter {
 
           seenRoutes.add(lineId);
 
-          const [oWalk, dWalk] = await Promise.all([
+          const [oWalk, dWalk, busWaitEst] = await Promise.all([
             getPedestrianWalkRoute(originPoint.latitude, originPoint.longitude, o.stop.latitude, o.stop.longitude, {
               skipNetwork: skipNetworkWalk,
               timeoutMs: 1800,
@@ -829,16 +856,31 @@ export class TransitRouter {
               skipNetwork: skipNetworkWalk,
               timeoutMs: 1800,
             }),
+            busFeedClient.getWaitEstimateForBus(o.stop.id, busLine.id, matchedDirId),
           ]);
 
+          const normBusId = normalizeBusRouteId(busLine.id);
+          const busAlerts = alerts.filter(
+            (a) =>
+              a.affectedLines.some((al) => normalizeBusRouteId(al) === normBusId) &&
+              (a.effect === 'SIGNIFICANT_DELAYS' || a.effect === 'NO_SERVICE' || a.effect === 'DETOUR')
+          );
+          const isSuspended = busAlerts.some((a) => a.effect === 'NO_SERVICE');
+          const isDelayed = busAlerts.some((a) => a.effect === 'SIGNIFICANT_DELAYS');
+          const isDetour = busAlerts.some((a) => a.effect === 'DETOUR');
+          const busDisrupted = isSuspended || isDelayed;
+
           const rawSchedMin = matchedPattern[dIdx][1] - matchedPattern[oIdx][1];
-          const rideMinutes = Math.max(
+          let rideMinutes = Math.max(
             4,
             rawSchedMin > 0
               ? rawSchedMin
               : Math.round((haversineMeters(o.stop.latitude, o.stop.longitude, d.stop.latitude, d.stop.longitude) / 1000 / 13) * 60)
           );
-          const waitMinutes = Math.max(3, Math.round(busLine.headwayMinutes / 2));
+          if (isSuspended) rideMinutes += 25;
+          else if (isDelayed) rideMinutes += 10;
+
+          const waitMinutes = busWaitEst.waitMinutes;
           const initialWalk = oWalk.durationMinutes;
           const finalWalk = dWalk.durationMinutes;
           const totalDuration = initialWalk + waitMinutes + rideMinutes + finalWalk;
@@ -898,7 +940,12 @@ export class TransitRouter {
               toCoordinates: [d.stop.latitude, d.stop.longitude],
               pathCoordinates: busPathCoords,
               accessible: true,
-              source: 'SCHEDULED',
+              disrupted: busDisrupted,
+              disruptionReason: busAlerts[0]?.headerText,
+              vehicleId: busWaitEst.vehicleId,
+              feedTimestamp: busWaitEst.feedTimestamp,
+              statusLabel: busWaitEst.statusLabel,
+              source: busWaitEst.source,
             },
             {
               type: 'WALK',
@@ -941,14 +988,34 @@ export class TransitRouter {
             transferCount: 0,
             minutesDifferenceFromDeadline: delta,
             isRecommended: false,
-            recommendationReason: `Direct surface bus on ${busLine.id}. Scheduled MTA Bus GTFS timetable (no subway stairs).`,
-            status: delta > 0 ? 'DELAY_RISK' : 'ON_TRACK',
+            recommendationReason:
+              busWaitEst.source === 'OFFICIAL_LIVE'
+                ? `Direct surface bus on ${busLine.id} with live MTA Bus Time arrival (~${waitMinutes}m wait).`
+                : `Direct surface bus on ${busLine.id}. Scheduled MTA Bus GTFS timetable (no subway stairs).`,
+            status: busDisrupted ? 'DISRUPTED' : delta > 0 ? 'DELAY_RISK' : 'ON_TRACK',
             accessible: true,
+            boardingStationId: o.stop.id,
+            boardingStationName: o.stop.name,
+            exitStationId: d.stop.id,
+            exitStationName: d.stop.name,
             walkSource: oWalk.walkSource,
-            scheduleSourceNote: 'Static MTA Bus GTFS schedule (live bus GPS key not configured)',
-            dataSource: 'SCHEDULED',
-            freshnessTimestamp: new Date().toISOString(),
-            activeAlerts: [],
+            scheduleSourceNote:
+              busWaitEst.source === 'OFFICIAL_LIVE'
+                ? 'Live MTA Bus Time GTFS-RT prediction + static stop sequence'
+                : busWaitEst.statusLabel === 'Data Delayed'
+                ? 'MTA Bus GTFS-RT feed delayed (>2 min old); using cautious estimate'
+                : 'Static MTA Bus GTFS timetable (live bus trip update unavailable)',
+            dataSource: busWaitEst.source === 'OFFICIAL_LIVE' || busAlerts.length > 0 ? 'OFFICIAL_LIVE' : 'SCHEDULED',
+            statusLabel: busWaitEst.statusLabel,
+            transitOperationStatus: isSuspended
+              ? 'SUSPENDED'
+              : isDelayed
+              ? 'DELAYED'
+              : isDetour
+              ? 'SERVICE_CHANGE'
+              : 'ON_TRACK',
+            freshnessTimestamp: busWaitEst.feedTimestamp || new Date().toISOString(),
+            activeAlerts: busAlerts,
           });
 
           if (results.length >= 2) return results;
@@ -1027,17 +1094,24 @@ export class TransitRouter {
     if (sols.length === 0) return null;
     const subSol = sols[0];
 
-    const originWalk = await getPedestrianWalkRoute(originPoint.latitude, originPoint.longitude, oBus.latitude, oBus.longitude, {
-      skipNetwork: skipNetworkWalk,
-      timeoutMs: 1800,
-    });
+    const [originWalk, busWaitEst] = await Promise.all([
+      getPedestrianWalkRoute(originPoint.latitude, originPoint.longitude, oBus.latitude, oBus.longitude, {
+        skipNetwork: skipNetworkWalk,
+        timeoutMs: 1800,
+      }),
+      busFeedClient.getWaitEstimateForBus(oBus.id, busLine.id),
+    ]);
 
     const initialWalk = originWalk.durationMinutes;
-    const busWait = Math.max(3, Math.round(busLine.headwayMinutes / 2));
+    const busWait = busWaitEst.waitMinutes;
     const busRide = matchedTransferStop.busRideMin;
     const xferWalk = 3;
     const subLine = subSol.segments[0].routeId;
-    const subWaitEst = await mtaFeedClient.getWaitEstimateForLine(matchedTransferStop.station.id, subLine);
+    const subWaitEst = await mtaFeedClient.getWaitEstimateForLine(
+      matchedTransferStop.station.id,
+      subLine,
+      subSol.segments[0].directionId
+    );
     const xferTotal = xferWalk + subWaitEst.waitMinutes;
     const subwayRide = Math.max(3, Math.round(subSol.totalInVehicleSeconds / 60));
     const exitAccess = destSubwayWalk.station.isTransferPoint ? 2 : 1;
@@ -1126,7 +1200,10 @@ export class TransitRouter {
         fromCoordinates: [oBus.latitude, oBus.longitude],
         toCoordinates: [matchedTransferStop.station.latitude, matchedTransferStop.station.longitude],
         pathCoordinates: busCoords,
-        source: 'SCHEDULED',
+        vehicleId: busWaitEst.vehicleId,
+        feedTimestamp: busWaitEst.feedTimestamp,
+        statusLabel: busWaitEst.statusLabel,
+        source: busWaitEst.source,
       },
       {
         type: 'TRANSFER',
@@ -1166,6 +1243,8 @@ export class TransitRouter {
         toCoordinates: [destSubwayWalk.station.latitude, destSubwayWalk.station.longitude],
         pathCoordinates: subCoords,
         headsign: seg.headsign,
+        feedTimestamp: subWaitEst.feedTimestamp,
+        statusLabel: subWaitEst.statusLabel,
         source: subWaitEst.source,
       },
     ];
@@ -1222,10 +1301,24 @@ export class TransitRouter {
       exitStationId: destSubwayWalk.station.id,
       exitStationName: destSubwayWalk.station.name,
       walkSource: originWalk.walkSource,
-      scheduleSourceNote: 'Scheduled MTA Bus GTFS + MTA Subway GTFS',
-      dataSource: subWaitEst.source === 'OFFICIAL_LIVE' ? 'OFFICIAL_LIVE' : 'SCHEDULED',
-      freshnessTimestamp: new Date().toISOString(),
-      activeAlerts: alerts.filter(a => a.affectedLines.includes(seg.routeId)),
+      scheduleSourceNote:
+        busWaitEst.source === 'OFFICIAL_LIVE' || subWaitEst.source === 'OFFICIAL_LIVE'
+          ? 'Live MTA Bus/Subway GTFS-RT + static GTFS schedule'
+          : 'Scheduled MTA Bus GTFS + MTA Subway GTFS',
+      dataSource:
+        busWaitEst.source === 'OFFICIAL_LIVE' || subWaitEst.source === 'OFFICIAL_LIVE'
+          ? 'OFFICIAL_LIVE'
+          : 'SCHEDULED',
+      statusLabel:
+        busWaitEst.source === 'OFFICIAL_LIVE' || subWaitEst.source === 'OFFICIAL_LIVE'
+          ? 'Live MTA'
+          : 'Scheduled',
+      freshnessTimestamp: busWaitEst.feedTimestamp || subWaitEst.feedTimestamp || new Date().toISOString(),
+      activeAlerts: alerts.filter(
+        a =>
+          a.affectedLines.includes(seg.routeId) ||
+          a.affectedLines.some(al => normalizeBusRouteId(al) === normalizeBusRouteId(busLine.id))
+      ),
     };
   }
 

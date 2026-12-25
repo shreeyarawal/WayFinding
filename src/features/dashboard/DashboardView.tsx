@@ -27,7 +27,9 @@ import {
   CloudSnow,
   CloudRain,
   Wind,
-  Thermometer
+  Thermometer,
+  CloudLightning,
+  Droplets
 } from 'lucide-react';
 
 interface DashboardViewProps {
@@ -159,13 +161,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         const topAlert = visibleWeatherAlerts[0];
         const primaryMatch = topAlert.affectedCommutes[0];
         const WeatherIcon =
-          topAlert.type === 'SNOW_ADVISORY'
+          topAlert.type === 'SNOW_ADVISORY' || topAlert.type === 'ICE_ADVISORY'
             ? CloudSnow
+            : topAlert.type === 'THUNDERSTORM'
+            ? CloudLightning
+            : topAlert.type === 'FLOODING'
+            ? Droplets
             : topAlert.type === 'HEAVY_RAIN'
             ? CloudRain
             : topAlert.type === 'HIGH_WIND'
             ? Wind
             : Thermometer;
+
+        const formattedUpdatedAt = topAlert.updatedAt
+          ? new Intl.DateTimeFormat('en-US', {
+              timeZone: 'America/New_York',
+              hour: 'numeric',
+              minute: '2-digit',
+            }).format(new Date(topAlert.updatedAt))
+          : null;
 
         return (
           <section
@@ -202,6 +216,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     ) : (
                       <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-blue-50 text-accent border border-blue-200">
                         {topAlert.providerLabel}
+                      </span>
+                    )}
+                    {formattedUpdatedAt && (
+                      <span className="text-[10px] text-text-secondary">
+                        Updated {formattedUpdatedAt}
                       </span>
                     )}
                   </div>
@@ -287,6 +306,111 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Compact Live Commute Status Summary (Transit Status, Next Subway/Bus, Weather, Last Updated) */}
+          {evaluation.liveSummary && (() => {
+            const summary = evaluation.liveSummary;
+            const statusColorClass =
+              summary.transitStatus === 'ON_TRACK'
+                ? 'text-emerald-700'
+                : summary.transitStatus === 'SUSPENDED'
+                ? 'text-red-700'
+                : summary.transitStatus === 'DELAYED' || summary.transitStatus === 'SERVICE_CHANGE'
+                ? 'text-amber-700'
+                : 'text-slate-600';
+
+            const lastUpdatedFormatted = new Intl.DateTimeFormat('en-US', {
+              timeZone: 'America/New_York',
+              hour: 'numeric',
+              minute: '2-digit',
+            }).format(new Date(summary.lastUpdated));
+
+            return (
+              <div
+                data-testid="live-commute-status-summary"
+                className="mb-4 px-3.5 py-2.5 rounded-lg bg-slate-50/70 border border-slate-200/80 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs"
+              >
+                <div className="flex items-center gap-1.5">
+                  <span className="text-text-secondary font-medium">Transit Status:</span>
+                  <span className={`font-bold ${statusColorClass}`}>
+                    {summary.transitStatusLabel}
+                  </span>
+                </div>
+
+                {summary.usesSubway && summary.nextSubway && (
+                  <div className="flex items-center gap-1.5">
+                    <Train className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span className="text-text-secondary font-medium">Next Subway:</span>
+                    <span className="font-bold text-text-primary">
+                      {summary.nextSubway.minutesAway !== null
+                        ? `${summary.nextSubway.minutesAway} min`
+                        : 'Unavailable'}
+                    </span>
+                    <span className="text-[11px] text-slate-600">
+                      ({summary.nextSubway.lineId} · {summary.nextSubway.stationName.split('/')[0]})
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold px-1.5 py-0.2 rounded border ${
+                        summary.nextSubway.statusLabel === 'Live MTA'
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : summary.nextSubway.statusLabel === 'Data Delayed' || summary.nextSubway.statusLabel === 'Unavailable'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {summary.nextSubway.statusLabel}
+                    </span>
+                  </div>
+                )}
+
+                {summary.usesBus && summary.nextBus && (
+                  <div className="flex items-center gap-1.5">
+                    <Bus className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
+                    <span className="text-text-secondary font-medium">Next Bus:</span>
+                    <span className="font-bold text-text-primary">
+                      {summary.nextBus.minutesAway !== null
+                        ? `${summary.nextBus.minutesAway} min`
+                        : 'Unavailable'}
+                    </span>
+                    <span className="text-[11px] text-slate-600">
+                      ({summary.nextBus.lineId} · {summary.nextBus.stopName})
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold px-1.5 py-0.2 rounded border ${
+                        summary.nextBus.statusLabel === 'Live MTA'
+                          ? 'bg-blue-50 text-blue-700 border-blue-200'
+                          : summary.nextBus.statusLabel === 'Data Delayed' || summary.nextBus.statusLabel === 'Unavailable'
+                          ? 'bg-amber-50 text-amber-800 border-amber-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {summary.nextBus.statusLabel}
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-text-secondary font-medium">Weather:</span>
+                  <span
+                    className={`font-semibold ${
+                      summary.weatherStatus.hasAdvisory
+                        ? 'text-amber-700'
+                        : summary.weatherStatus.source === 'STALE_UNAVAILABLE'
+                        ? 'text-slate-500'
+                        : 'text-text-primary'
+                    }`}
+                  >
+                    {summary.weatherStatus.summary}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1 text-[11px] text-slate-500 ml-auto">
+                  <Clock className="w-3 h-3" />
+                  <span>Updated {lastUpdatedFormatted}</span>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Disruption Alert & Side-by-Side Alternative Banner */}
           {isDisrupted && (

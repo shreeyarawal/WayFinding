@@ -13,7 +13,11 @@ import {
   NotificationLog,
   NearbyTransitCandidate,
   TripPlanDetailedResponse,
-  WeatherAlertsResponse
+  WeatherAlertsResponse,
+  BusArrivalPrediction,
+  BusVehiclePosition,
+  DataSourceType,
+  SubwayPredictionStatusLabel
 } from '@shared/types.js';
 
 const API_BASE = '/api';
@@ -230,13 +234,56 @@ export const api = {
     return Array.isArray(data.stations) ? data.stations : [];
   },
 
+  getStationArrivalsDetailed: async (stationId: string): Promise<{
+    stationId: string;
+    arrivals: any[];
+    statusLabel: SubwayPredictionStatusLabel;
+    dataSource: DataSourceType;
+    feedTimestamp?: string;
+    lastChecked: string;
+    feedErrors?: string[];
+  }> => {
+    return await requestJson(
+      `${API_BASE}/stations/${encodeURIComponent(stationId)}/arrivals`,
+      undefined,
+      'Failed to fetch station arrivals'
+    );
+  },
+
   getStationArrivals: async (stationId: string) => {
     const data = await requestJson<{ arrivals: any[] }>(
-      `${API_BASE}/stations/${stationId}/arrivals`,
+      `${API_BASE}/stations/${encodeURIComponent(stationId)}/arrivals`,
       undefined,
       'Failed to fetch station arrivals'
     );
     return Array.isArray(data.arrivals) ? data.arrivals : [];
+  },
+
+  getBusStopArrivals: async (stopId: string, lineId?: string): Promise<{
+    arrivals: BusArrivalPrediction[];
+    statusLabel: SubwayPredictionStatusLabel;
+    dataSource: DataSourceType;
+    feedTimestamp?: string;
+    lastChecked: string;
+  }> => {
+    const params = lineId ? `?lineId=${encodeURIComponent(lineId)}` : '';
+    return await requestJson(
+      `${API_BASE}/transit/stops/${encodeURIComponent(stopId)}/arrivals${params}`,
+      undefined,
+      'Failed to fetch bus stop arrivals'
+    );
+  },
+
+  getBusVehicles: async (lineId: string): Promise<{
+    vehicles: BusVehiclePosition[];
+    feedTimestamp?: string;
+    isStale: boolean;
+  }> => {
+    return await requestJson(
+      `${API_BASE}/transit/buses/${encodeURIComponent(lineId)}/vehicles`,
+      undefined,
+      'Failed to fetch bus vehicle positions'
+    );
   },
 
   // Trip Planning

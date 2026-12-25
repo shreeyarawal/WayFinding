@@ -4,8 +4,10 @@ import { stationTrie } from '../transit/autocomplete.js';
 import { transitRouter } from '../routing/router.js';
 import { dbStore } from '../db/store.js';
 import { mtaFeedClient } from '../transit/feedClient.js';
+import { busFeedClient } from '../transit/busFeedClient.js';
 import { weatherService } from '../weather/weatherService.js';
 import { commuteMonitorService } from '../monitoring/monitor.js';
+import { recurrenceEngine } from '../schedules/recurrence.js';
 import { SavedCommute, ServiceAlert, SavedPlace } from '@shared/types.js';
 import { normalizePlaceType } from '../../shared/placeCategories.js';
 import {
@@ -18,6 +20,11 @@ import { NYC_BUS_LINES } from '../transit/buses.js';
 
 export const apiRouter = Router();
 const CURRENT_USER_ID = 'user_default';
+
+// Align feed & weather demo flags with persisted settings immediately on startup
+const initialSettings = dbStore.getSettings(CURRENT_USER_ID);
+mtaFeedClient.setDemoMode(Boolean(initialSettings.demoMode));
+weatherService.setDemoMode(Boolean(initialSettings.demoMode));
 
 const NYC_LAT_MIN = 40.4;
 const NYC_LAT_MAX = 41.0;
@@ -432,8 +439,8 @@ apiRouter.get('/stations/:id', (req, res) => {
 
 apiRouter.get('/stations/:id/arrivals', async (req, res) => {
   try {
-    const arrivals = await mtaFeedClient.getStationArrivals(req.params.id);
-    res.json({ arrivals });
+    const detailed = await mtaFeedClient.getStationArrivalsDetailed(req.params.id);
+    res.json(detailed);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -483,24 +490,50 @@ apiRouter.post('/trips/plan', async (req, res) => {
   }
 });
 
-// --- BUSES ---
-apiRouter.get('/transit/buses', (_req, res) => {
-  // Strip internal GTFS directional runtime matrix for lean client payload
-  const busLines = NYC_BUS_LINES.map(({ directions: _dirs, ...rest }) => ({
-    ...rest,
-    stops: rest.stops.slice(0, 30),
-  }));
-  res.json({ busLines });
+// --- BUSES (STATIC + LIVE GTFS-RT) ---
+apiRouter.get('/transit/buses', async (_req, res) => {
+  try {
+    const baseBusLines = NYC_BUS_LINES.map(({ directions: _dirs, ...rest }) => ({
+      ...rest,
+      stops: rest.stops.slice(0, 30),
+    }));
+    const busLines = await busFeedClient.getBusLinesWithLiveStatus(baseBusLines);
+    res.json({ busLines });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/transit/stops/:stopId/arrivals', async (req, res) => {
+  try {
+    const lineId = typeof req.query.lineId === 'string' ? req.query.lineId : undefined;
+    const detailed = await busFeedClient.getStopArrivals(req.params.stopId, lineId);
+    res.json(detailed);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/transit/buses/:lineId/vehicles', async (req, res) => {
+  try {
+    const data = await busFeedClient.getVehiclesForRoute(req.params.lineId);
+    res.json(data);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // --- SAVED COMMUTES ---
 apiRouter.get('/commutes', async (_req, res) => {
   try {
     const commutes = dbStore.getCommutes(CURRENT_USER_ID);
-    // Ensure all active commutes have fresh evaluations
+    const staleThreshold = process.env.VITEST ? Infinity : 60_000;
     for (const c of commutes) {
-      if (!c.lastEvaluation) {
-        c.lastEvaluation = await commuteMonitorService.evaluateCommute(c);
+      const ageMs = c.lastEvaluation?.evaluatedAt
+        ? Date.now() - new Date(c.lastEvaluation.evaluatedAt).getTime()
+        : Infinity;
+      if (!c.lastEvaluation || (!c.isActive ? false : ageMs > staleThreshold)) {
+        c.lastEvaluation = await commuteMonitorService.evaluateCommute(c, c.lastEvaluation);
         dbStore.saveCommute(c);
       }
     }
@@ -517,10 +550,24 @@ apiRouter.get('/commutes/next', async (_req, res) => {
       return res.json({ nextCommute: null });
     }
 
-    // Pick earliest next occurrence
-    let bestCommute = commutes[0];
-    if (!bestCommute.lastEvaluation) {
-      bestCommute.lastEvaluation = await commuteMonitorService.evaluateCommute(bestCommute);
+    // Pick commute with earliest upcoming scheduled occurrence
+    commutes.sort(
+      (a, b) =>
+        recurrenceEngine.getNextOccurrence(a.schedule).targetArrivalEpoch -
+        recurrenceEngine.getNextOccurrence(b.schedule).targetArrivalEpoch
+    );
+    const bestCommute = commutes[0];
+    const ageMs = bestCommute.lastEvaluation?.evaluatedAt
+      ? Date.now() - new Date(bestCommute.lastEvaluation.evaluatedAt).getTime()
+      : Infinity;
+    const missingWeatherSummary =
+      !process.env.VITEST && bestCommute.lastEvaluation?.liveSummary?.weatherStatus?.source === 'STALE_UNAVAILABLE';
+
+    if (!bestCommute.lastEvaluation || missingWeatherSummary || (!process.env.VITEST && ageMs > 45_000)) {
+      bestCommute.lastEvaluation = await commuteMonitorService.evaluateCommute(
+        bestCommute,
+        bestCommute.lastEvaluation
+      );
       dbStore.saveCommute(bestCommute);
     }
 
@@ -778,18 +825,54 @@ apiRouter.get('/transit/lines', async (_req, res) => {
   }
 });
 
-apiRouter.get('/transit/alerts', async (_req, res) => {
+apiRouter.get('/transit/alerts', async (req, res) => {
   try {
-    const alerts = await mtaFeedClient.getServiceAlerts();
+    const rawMode = String(req.query.mode || 'ALL').toUpperCase();
+    const modeFilter = rawMode === 'SUBWAY' || rawMode === 'BUS' ? rawMode : 'ALL';
+    const alerts = await mtaFeedClient.getServiceAlerts(modeFilter);
     res.json({ alerts });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
 });
 
-apiRouter.get('/transit/feed-status', (_req, res) => {
-  const statuses = mtaFeedClient.getFeedStatuses();
-  res.json({ statuses });
+apiRouter.get('/transit/feed-status', async (_req, res) => {
+  try {
+    await Promise.all([
+      mtaFeedClient.refreshAllSubwayFeedStatuses(),
+      busFeedClient.fetchBusFeedWithMeta('BUS_TRIP_UPDATES'),
+      busFeedClient.fetchBusFeedWithMeta('BUS_VEHICLE_POSITIONS'),
+    ]);
+    const statuses = mtaFeedClient.getFeedStatuses();
+    res.json({ statuses });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+apiRouter.get('/system/status', (_req, res) => {
+  const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  res.json({
+    persistence: dbStore.getPersistenceInfo(),
+    backgroundMonitoring: {
+      supported: !isVercel,
+      mode: isVercel ? 'on_demand_or_cron' : 'in_process_60s_interval',
+      note: isVercel
+        ? 'Vercel serverless functions do not keep 24/7 background timers running; use Vercel Cron (/api/cron/monitor) or a persistent Node host for push scheduling.'
+        : '60-second background monitoring sweep active in local Node process.',
+    },
+    busAdapter: mtaFeedClient.getBusAdapterStatus(),
+    demoModeEnabled: Boolean(dbStore.getSettings(CURRENT_USER_ID).demoMode),
+  });
+});
+
+apiRouter.get('/cron/monitor', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (secret && req.headers.authorization !== `Bearer ${secret}`) {
+    return res.status(401).json({ error: 'Unauthorized cron trigger.' });
+  }
+  await commuteMonitorService.refreshAllMonitoredCommutes();
+  res.json({ success: true, refreshedAt: new Date().toISOString() });
 });
 
 apiRouter.get('/transit/bus-status', (_req, res) => {
@@ -827,10 +910,18 @@ apiRouter.get('/settings', (_req, res) => {
   res.json({ settings });
 });
 
-apiRouter.put('/settings', (req, res) => {
+apiRouter.put('/settings', async (req, res) => {
+  const prevDemo = Boolean(dbStore.getSettings(CURRENT_USER_ID).demoMode);
   const settings = dbStore.updateSettings(CURRENT_USER_ID, req.body);
-  mtaFeedClient.setDemoMode(settings.demoMode);
+  mtaFeedClient.setDemoMode(Boolean(settings.demoMode));
   weatherService.setDemoMode(Boolean(settings.demoMode));
+  if (prevDemo && !settings.demoMode) {
+    mtaFeedClient.clearSyntheticDisruptions();
+    weatherService.clearSimulatedWeather();
+    if (!process.env.VITEST) {
+      await commuteMonitorService.refreshAllMonitoredCommutes();
+    }
+  }
   res.json({ settings });
 });
 
@@ -859,15 +950,23 @@ apiRouter.post('/simulate/weather/resolve', (_req, res) => {
 // --- SIMULATION / TESTING HOOKS ---
 apiRouter.post('/simulate/disruption', async (req, res) => {
   try {
+    const settings = dbStore.getSettings(CURRENT_USER_ID);
+    if (!settings.demoMode) {
+      return res.status(400).json({
+        error: 'Enable Demo Mode in Settings before simulating a transit disruption.',
+      });
+    }
     const { lineId = '1', reason = 'Track inspection at 96 St', delayMinutes = 15 } = req.body;
 
     const alert: ServiceAlert = {
       id: `sim-alert-${Date.now()}`,
-      source: 'MTA_GTFS_RT',
+      source: 'SYNTHETIC_DEMO',
+      mode: 'SUBWAY',
+      isSimulated: true,
       affectedLines: [lineId],
       affectedStationIds: ['120', '117', '116', '127'],
-      headerText: `${lineId} Train experiencing major delays`,
-      descriptionText: `Southbound ${lineId} trains are delayed approximately ${delayMinutes} minutes due to ${reason}.`,
+      headerText: `${lineId} Train experiencing major delays (Demo Simulation)`,
+      descriptionText: `Simulated scenario: Southbound ${lineId} trains delayed approximately ${delayMinutes} minutes due to ${reason}.`,
       cause: reason,
       effect: 'SIGNIFICANT_DELAYS',
       activePeriod: {

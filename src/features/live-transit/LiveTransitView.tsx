@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Station, TransitLine, ServiceAlert, FeedStatus, BusLine } from '@shared/types.js';
+import { Station, TransitLine, ServiceAlert, FeedStatus, BusLine, BusArrivalPrediction, DataSourceType, SubwayPredictionStatusLabel } from '@shared/types.js';
 import { api } from '../../lib/api.js';
 import { SubwayBullet } from '../../components/SubwayBullet.js';
 import { BusBadge } from '../../components/BusBadge.js';
@@ -38,6 +38,11 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
 }) => {
   const [selectedStation, setSelectedStation] = useState<Station | null>(stations[0] || null);
   const [arrivals, setArrivals] = useState<any[]>([]);
+  const [arrivalsMeta, setArrivalsMeta] = useState<{
+    statusLabel: SubwayPredictionStatusLabel;
+    dataSource: DataSourceType;
+    feedTimestamp?: string;
+  }>({ statusLabel: 'Scheduled', dataSource: 'SCHEDULED' });
   const [isLoadingArrivals, setIsLoadingArrivals] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [busSearchQuery, setBusSearchQuery] = useState('');
@@ -45,6 +50,10 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
   const [selectedBorough, setSelectedBorough] = useState<string>('All');
   const [selectedBusBorough, setSelectedBusBorough] = useState<string>('All');
   const [expandedBusId, setExpandedBusId] = useState<string | null>(null);
+  const [selectedBusStopId, setSelectedBusStopId] = useState<string | null>(null);
+  const [busStopArrivals, setBusStopArrivals] = useState<BusArrivalPrediction[]>([]);
+  const [busStopMeta, setBusStopMeta] = useState<{ statusLabel: SubwayPredictionStatusLabel; feedTimestamp?: string } | null>(null);
+  const [isLoadingBusStop, setIsLoadingBusStop] = useState(false);
 
   useEffect(() => {
     if (selectedStation) {
@@ -55,12 +64,38 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
   const loadArrivals = async (stationId: string) => {
     setIsLoadingArrivals(true);
     try {
-      const data = await api.getStationArrivals(stationId);
-      setArrivals(data);
+      const detailed = await api.getStationArrivalsDetailed(stationId);
+      setArrivals(detailed.arrivals || []);
+      setArrivalsMeta({
+        statusLabel: detailed.statusLabel || 'Scheduled',
+        dataSource: detailed.dataSource || 'SCHEDULED',
+        feedTimestamp: detailed.feedTimestamp,
+      });
     } catch (err) {
       console.error(err);
+      setArrivals([]);
+      setArrivalsMeta({ statusLabel: 'Unavailable', dataSource: 'STALE_UNAVAILABLE' });
     } finally {
       setIsLoadingArrivals(false);
+    }
+  };
+
+  const loadBusStopArrivals = async (stopId: string, lineId: string) => {
+    if (selectedBusStopId === stopId) {
+      setSelectedBusStopId(null);
+      return;
+    }
+    setSelectedBusStopId(stopId);
+    setIsLoadingBusStop(true);
+    try {
+      const res = await api.getBusStopArrivals(stopId, lineId);
+      setBusStopArrivals(res.arrivals || []);
+      setBusStopMeta({ statusLabel: res.statusLabel, feedTimestamp: res.feedTimestamp });
+    } catch {
+      setBusStopArrivals([]);
+      setBusStopMeta({ statusLabel: 'Unavailable' });
+    } finally {
+      setIsLoadingBusStop(false);
     }
   };
 
@@ -204,11 +239,18 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
 
                 {/* Live Arrival Board */}
                 <div>
-                  <div className="flex items-center justify-between mb-3">
-                    <span className="text-xs font-bold uppercase tracking-wider text-text-secondary">
-                      Live Train Arrivals (GTFS-RT)
-                    </span>
-                    <DataSourceBadge source={arrivals[0]?.source || 'SCHEDULED'} />
+                  <div className="flex items-center justify-between mb-3 gap-2 flex-wrap">
+                    <div>
+                      <span className="text-xs font-bold uppercase tracking-wider text-text-secondary">
+                        Train Arrivals (GTFS-RT)
+                      </span>
+                      {arrivalsMeta.feedTimestamp && (
+                        <span className="ml-2 text-[10px] text-slate-500">
+                          Feed: {new Date(arrivalsMeta.feedTimestamp).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', second: '2-digit' })}
+                        </span>
+                      )}
+                    </div>
+                    <DataSourceBadge source={arrivalsMeta.dataSource} lastUpdated={arrivalsMeta.feedTimestamp} />
                   </div>
 
                   {isLoadingArrivals ? (
@@ -237,7 +279,14 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
                             <div className="text-base font-extrabold text-accent">
                               {arr.minutesAway === 0 ? 'Approaching' : `${arr.minutesAway} min`}
                             </div>
-                            <div className="text-[10px] text-slate-500">{arr.expectedArrivalTime}</div>
+                            <div className="text-[10px] text-slate-500 flex items-center justify-end gap-1">
+                              <span>{arr.expectedArrivalTime}</span>
+                              {arr.statusLabel && (
+                                <span className={`px-1 rounded text-[9px] font-semibold ${arr.statusLabel === 'Live MTA' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}`}>
+                                  {arr.statusLabel}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
                       ))}
@@ -383,21 +432,42 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
                       <BusBadge line={bus.id} size="md" />
                       <div>
                         <div className="text-xs font-bold text-text-primary leading-tight">{bus.name}</div>
-                        <div className="flex items-center gap-2 mt-0.5">
+                        <div className="flex items-center gap-2 mt-0.5 flex-wrap">
                           <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">{bus.borough}</span>
                           <span className="text-[10px] text-slate-400">•</span>
                           <span className="text-[10px] text-slate-500">Every {bus.headwayMinutes} min</span>
+                          {typeof bus.activeVehiclesCount === 'number' && bus.activeVehiclesCount > 0 && (
+                            <>
+                              <span className="text-[10px] text-slate-400">•</span>
+                              <span className="text-[10px] font-semibold text-blue-700">{bus.activeVehiclesCount} live active</span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                        isSBS ? 'bg-sky-100 text-sky-800' : 'bg-emerald-100 text-emerald-800'
-                      }`}
-                    >
-                      {bus.serviceType === 'SBS' ? 'Select Bus' : 'Local'}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          bus.status === 'Good Service'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : bus.status === 'Delays' || bus.status === 'Detour' || bus.status === 'Service Change'
+                            ? 'bg-amber-100 text-amber-800'
+                            : bus.status === 'Suspended'
+                            ? 'bg-red-100 text-red-800'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {bus.status}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                          isSBS ? 'bg-sky-100 text-sky-800' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {bus.serviceType === 'SBS' ? 'SBS' : 'Local'}
+                      </span>
+                    </div>
                   </div>
 
                   {bus.statusDescription && (
@@ -426,12 +496,49 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
 
                     {isExpanded && (
                       <div className="mt-2.5 pl-3 border-l-2 border-accent/40 space-y-1.5 py-1">
-                        {bus.stops.map((stop, sIdx) => (
-                          <div key={stop.id} className="text-[11px] text-slate-700 flex items-center gap-2">
-                            <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
-                            <span>{stop.name}</span>
-                          </div>
-                        ))}
+                        {bus.stops.map((stop) => {
+                          const isStopOpen = selectedBusStopId === stop.id;
+                          return (
+                            <div key={stop.id} className="space-y-1">
+                              <button
+                                type="button"
+                                onClick={() => loadBusStopArrivals(stop.id, bus.id)}
+                                className="w-full text-left text-[11px] text-slate-700 hover:text-accent flex items-center justify-between gap-2 py-0.5"
+                              >
+                                <span className="flex items-center gap-2 min-w-0">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
+                                  <span className="truncate">{stop.name}</span>
+                                </span>
+                                <span className="text-[10px] font-semibold text-accent shrink-0">
+                                  {isStopOpen ? 'Hide ETAs' : 'Next bus'}
+                                </span>
+                              </button>
+                              {isStopOpen && (
+                                <div className="ml-3 p-2 rounded bg-slate-50 border border-slate-200 text-[10px] space-y-1">
+                                  {isLoadingBusStop ? (
+                                    <span className="text-slate-500">Checking live MTA Bus Time...</span>
+                                  ) : busStopArrivals.length === 0 ? (
+                                    <span className="text-slate-500">
+                                      No upcoming arrivals ({busStopMeta?.statusLabel || 'Unavailable'})
+                                    </span>
+                                  ) : (
+                                    busStopArrivals.slice(0, 3).map((ba, idx) => (
+                                      <div key={idx} className="flex items-center justify-between gap-2">
+                                        <span className="font-semibold text-slate-800">
+                                          {ba.minutesAway === 0 ? 'Arriving' : `${ba.minutesAway} min`} ({ba.expectedArrivalTime})
+                                          {ba.vehicleId ? ` · Bus #${ba.vehicleId.replace(/^MTA NYCT_/, '')}` : ''}
+                                        </span>
+                                        <span className={`px-1.5 py-0.2 rounded font-semibold ${ba.statusLabel === 'Live MTA' ? 'bg-blue-50 text-blue-700' : 'bg-slate-200 text-slate-700'}`}>
+                                          {ba.statusLabel}
+                                        </span>
+                                      </div>
+                                    ))
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -460,19 +567,30 @@ export const LiveTransitView: React.FC<LiveTransitViewProps> = ({
 
           <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
             {feedStatuses.map((feed) => (
-              <div key={feed.feedName} className="p-3.5 flex items-center justify-between text-xs bg-white">
+              <div key={feed.feedName} className="p-3.5 flex items-center justify-between gap-2 text-xs bg-white">
                 <div>
                   <div className="font-bold text-text-primary">{feed.feedName}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    Last sync: {new Date(feed.lastSuccessTimestamp).toLocaleTimeString()}
+                  <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2 flex-wrap">
+                    <span>Last sync: {new Date(feed.lastSuccessTimestamp).toLocaleTimeString()}</span>
+                    {feed.feedTimestamp && (
+                      <span>
+                        · Feed ts: {new Date(feed.feedTimestamp).toLocaleTimeString()} ({feed.ageSeconds ?? 0}s ago)
+                      </span>
+                    )}
+                    {feed.itemCount > 0 && <span>· {feed.itemCount} entities</span>}
                   </div>
+                  {feed.lastError && (
+                    <div className="text-[10px] text-amber-700 mt-0.5">{feed.lastError}</div>
+                  )}
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                   <span
                     className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
                       feed.status === 'ONLINE'
                         ? 'bg-emerald-100 text-emerald-800'
+                        : feed.status === 'OFFLINE'
+                        ? 'bg-red-100 text-red-800'
                         : 'bg-amber-100 text-amber-800'
                     }`}
                   >

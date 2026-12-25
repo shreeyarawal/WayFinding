@@ -50,6 +50,15 @@ export interface BusStop {
   connectedSubwayStationId?: string;
 }
 
+export type SubwayPredictionStatusLabel = 'Live MTA' | 'Scheduled' | 'Data Delayed' | 'Unavailable';
+
+export type TransitOperationStatus =
+  | 'ON_TRACK'
+  | 'DELAYED'
+  | 'SERVICE_CHANGE'
+  | 'SUSPENDED'
+  | 'UNKNOWN';
+
 export interface BusLine {
   id: string; // e.g. "M15-SBS", "B44-SBS", "M34-SBS", "Q32"
   name: string; // "M15 Select Bus Service (1st & 2nd Aves)"
@@ -57,11 +66,46 @@ export interface BusLine {
   serviceType: 'SBS' | 'LOCAL' | 'EXPRESS';
   color: string;
   textColor: string;
-  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Detour';
+  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Detour' | 'Suspended' | 'Unavailable';
   statusDescription?: string;
   headwayMinutes: number;
   stops: Array<{ id: string; name: string; latitude: number; longitude: number }>;
   lastUpdated: string;
+  dataSource?: DataSourceType;
+  activeVehiclesCount?: number;
+}
+
+export interface BusArrivalPrediction {
+  lineId: string;
+  stopId: string;
+  stopName: string;
+  directionId?: number;
+  headsign?: string;
+  expectedArrivalTime: string;
+  minutesAway: number;
+  vehicleId?: string;
+  tripId: string;
+  distanceMeters?: number;
+  acceptingPassengers: boolean;
+  source: DataSourceType;
+  statusLabel: SubwayPredictionStatusLabel;
+  feedTimestamp?: string;
+  isStale?: boolean;
+}
+
+export interface BusVehiclePosition {
+  vehicleId: string;
+  lineId: string;
+  tripId?: string;
+  directionId?: number;
+  stopId?: string;
+  currentStatus?: 'INCOMING_AT' | 'STOPPED_AT' | 'IN_TRANSIT_TO';
+  latitude: number;
+  longitude: number;
+  bearing?: number;
+  timestamp: string;
+  acceptingPassengers: boolean;
+  isStale: boolean;
 }
 
 export interface SavedCommute {
@@ -117,9 +161,11 @@ export interface TransitLine {
   color: string;          // Hex color e.g. "#EE352E"
   textColor: string;      // "#FFFFFF" or "#000000"
   division: 'IRT' | 'BMT' | 'IND' | 'SIR';
-  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Suspended';
+  status: 'Good Service' | 'Delays' | 'Service Change' | 'Planned Work' | 'Suspended' | 'Unknown';
   statusDescription?: string;
   lastUpdated: string;
+  feedTimestamp?: string;
+  dataSource?: DataSourceType;
 }
 
 export interface WalkInstruction {
@@ -160,6 +206,9 @@ export interface LegStep {
   accessible?: boolean;
   disrupted?: boolean;
   disruptionReason?: string;
+  vehicleId?: string;
+  feedTimestamp?: string;
+  statusLabel?: SubwayPredictionStatusLabel;
   source: DataSourceType;
 }
 
@@ -222,6 +271,8 @@ export interface RouteOption {
   walkSource?: WalkDataSource;
   scheduleSourceNote?: string;
   dataSource: DataSourceType;
+  statusLabel?: SubwayPredictionStatusLabel;
+  transitOperationStatus?: TransitOperationStatus;
   freshnessTimestamp: string;
   activeAlerts: ServiceAlert[];
   rideshare?: RideshareComparison;
@@ -312,7 +363,9 @@ export interface PlaceSearchResponse {
 
 export interface ServiceAlert {
   id: string;
-  source: 'MTA_GTFS_RT' | 'SCHEDULED_WORK' | 'COMMUNITY_REPORT';
+  source: 'MTA_GTFS_RT' | 'SCHEDULED_WORK' | 'COMMUNITY_REPORT' | 'SYNTHETIC_DEMO';
+  mode?: 'SUBWAY' | 'BUS' | 'ALL';
+  isSimulated?: boolean;
   affectedLines: string[];
   affectedStationIds: string[];
   headerText: string;
@@ -330,9 +383,51 @@ export interface FeedStatus {
   feedName: string; // "subway_1234567", "subway_ace", "alerts", etc.
   status: 'ONLINE' | 'DEGRADED' | 'OFFLINE';
   lastSuccessTimestamp: string;
+  feedTimestamp?: string;
+  ageSeconds?: number;
   lastError?: string;
   itemCount: number;
   isStale: boolean; // true if older than threshold (e.g. 90s)
+}
+
+export interface CommuteLiveStatusSummary {
+  transitStatus: TransitOperationStatus;
+  transitStatusLabel: 'On Track' | 'Delayed' | 'Service Change' | 'Suspended' | 'Unknown';
+  transitReason?: string;
+  usesSubway: boolean;
+  usesBus: boolean;
+  nextSubway?: {
+    lineId: string;
+    stationId: string;
+    stationName: string;
+    minutesAway: number | null;
+    expectedArrivalTime?: string;
+    directionLabel?: string;
+    statusLabel: SubwayPredictionStatusLabel;
+    source: DataSourceType;
+    feedTimestamp?: string;
+  };
+  nextBus?: {
+    lineId: string;
+    stopId: string;
+    stopName: string;
+    minutesAway: number | null;
+    expectedArrivalTime?: string;
+    vehicleId?: string;
+    statusLabel: SubwayPredictionStatusLabel;
+    source: DataSourceType;
+    feedTimestamp?: string;
+  };
+  weatherStatus: {
+    summary: string;
+    hasAdvisory: boolean;
+    advisoryTitle?: string;
+    severity?: WeatherRiskSeverity;
+    source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO' | 'STALE_UNAVAILABLE';
+    isSimulated?: boolean;
+    updatedAt?: string;
+  };
+  lastUpdated: string;
 }
 
 export interface CommuteEvaluation {
@@ -350,6 +445,7 @@ export interface CommuteEvaluation {
   activeAlerts: ServiceAlert[];
   isMaterialChange: boolean; // whether reevaluation caused a notification
   dataSource: DataSourceType;
+  liveSummary?: CommuteLiveStatusSummary;
 }
 
 export interface NotificationLog {
@@ -360,7 +456,7 @@ export interface NotificationLog {
   title: string;
   body: string;
   sentAt: string;
-  type: 'SCHEDULED_REMINDER' | 'DISRUPTION_ALERT' | 'RESOLVED_ALERT';
+  type: 'SCHEDULED_REMINDER' | 'DISRUPTION_ALERT' | 'RESOLVED_ALERT' | 'WEATHER_ALERT' | 'LEAVE_BY_CHANGE';
   currentRouteETA: string;
   alternativeRouteETA?: string;
   disruptionReason?: string;
@@ -390,7 +486,10 @@ export type WeatherRiskSeverity = 'ADVISORY' | 'WATCH' | 'WARNING';
 
 export type WeatherAlertType =
   | 'SNOW_ADVISORY'
+  | 'ICE_ADVISORY'
   | 'HEAVY_RAIN'
+  | 'FLOODING'
+  | 'THUNDERSTORM'
   | 'HIGH_WIND'
   | 'EXTREME_COLD'
   | 'HEAT_ADVISORY'
@@ -402,6 +501,7 @@ export interface WeatherCommuteMatch {
   impactSummary: string;
   affectedModes: ('subway' | 'bus' | 'walk')[];
   recommendedExtraBufferMinutes: number;
+  commuteWindow?: string;
 }
 
 export interface WeatherAlert {
@@ -416,6 +516,8 @@ export interface WeatherAlert {
   snowfallInches?: number;
   source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO';
   providerLabel: string;
+  sourceUrl?: string;
+  observationStation?: string;
   isSimulated: boolean;
   updatedAt: string;
   affectedCommutes: WeatherCommuteMatch[];
@@ -429,7 +531,10 @@ export interface WeatherAlertsResponse {
     windMph: number;
     conditionText: string;
     updatedAt: string;
-    source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO';
+    source: 'OFFICIAL_LIVE' | 'SYNTHETIC_DEMO' | 'STALE_UNAVAILABLE';
+    observationStation?: string;
   };
+  weatherUnavailable?: boolean;
+  weatherError?: string;
   demoModeEnabled: boolean;
 }

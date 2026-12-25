@@ -46,13 +46,34 @@ export function App() {
   // Notification Modal State
   const [isNotificationModalOpen, setIsNotificationModalOpen] = useState(false);
 
-  // Load initial data
+  // Load initial data + visibility-aware 45s live transit & weather polling
   useEffect(() => {
     loadAllData();
+
+    const pollIntervalMs = 45_000;
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        loadAllData({ silent: true });
+      }
+    }, pollIntervalMs);
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadAllData({ silent: true });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, []);
 
-  const loadAllData = async () => {
-    setIsLoading(true);
+  const loadAllData = async (options?: { silent?: boolean }) => {
+    if (!options?.silent) {
+      setIsLoading(true);
+    }
     try {
       const [
         next,
@@ -94,7 +115,9 @@ export function App() {
     } catch (err) {
       console.error('Failed to load initial data:', err);
     } finally {
-      setIsLoading(false);
+      if (!options?.silent) {
+        setIsLoading(false);
+      }
     }
   };
 
